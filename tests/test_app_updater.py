@@ -10,13 +10,14 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from core.app_updater import (
     ApplicationRelease,
     ApplicationUpdater,
     PreparedUpdate,
     UpdateError,
+    _read_url,
     parse_version,
 )
 
@@ -132,9 +133,49 @@ class ApplicationUpdaterTests(unittest.TestCase):
 
     def test_download_rejects_checksum_mismatch(self):
         release = self.release(b'expected')
-        with patch('core.app_updater.urlopen', return_value=Response(b'tampered')):
+        with patch('core.app_updater.urlopen', side_effect=lambda *_args, **_kwargs: Response(b'tampered')):
             with self.assertRaisesRegex(UpdateError, 'SHA-256'):
                 self.updater.download(release, self.root / 'update.zip')
+
+    def test_metadata_read_retries_connection_reset(self):
+        reset = URLError(ConnectionResetError('connection reset'))
+        with patch('core.app_updater.urlopen', side_effect=(reset, Response(b'ok'))) as opener:
+            self.assertEqual(_read_url('https://github.com/metadata', 10), b'ok')
+        self.assertEqual(opener.call_count, 2)
+
+    def test_download_retries_connection_reset(self):
+        data = b'verified package'
+        release = self.release(data)
+        reset = URLError(ConnectionResetError('connection reset'))
+        destination = self.root / 'update.zip'
+        with patch('core.app_updater.urlopen', side_effect=(
+                reset, Response(data, {'Content-Length': str(len(data))}))) as opener:
+            self.assertEqual(self.updater.download(release, destination), destination)
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(destination.read_bytes(), data)
+
+    def test_download_retries_an_incomplete_response(self):
+        data = b'verified package'
+        release = self.release(data)
+        destination = self.root / 'update.zip'
+        with patch('core.app_updater.urlopen', side_effect=(
+                Response(b'pkg', {'Content-Length': str(len(data))}),
+                Response(data, {'Content-Length': str(len(data))}))) as opener:
+            self.updater.download(release, destination)
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(destination.read_bytes(), data)
+
+    def test_failed_retries_keep_existing_destination_and_remove_partial_file(self):
+        release = self.release(b'verified package')
+        destination = self.root / 'update.zip'
+        destination.write_bytes(b'previous package')
+        with patch('core.app_updater.urlopen', return_value=Response(
+                b'pkg', {'Content-Length': str(release.size)})) as opener:
+            with self.assertRaisesRegex(UpdateError, '下载不完整'):
+                self.updater.download(release, destination)
+        self.assertEqual(opener.call_count, 3)
+        self.assertEqual(destination.read_bytes(), b'previous package')
+        self.assertFalse((self.root / '.update.zip.part').exists())
 
     def make_package(self):
         install_dir = self.root / 'HarmonicaPlayer'

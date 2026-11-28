@@ -11,6 +11,7 @@ import sys
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from pathlib import Path, PurePosixPath
 from typing import Callable
 from urllib.error import HTTPError, URLError
@@ -23,6 +24,8 @@ from core.version import __version__
 _REPOSITORY = 'DamonBBQ/shushu-s-harmonica'
 _RELEASE_URL = f'https://api.github.com/repos/{_REPOSITORY}/releases/latest'
 _TIMEOUT_SECONDS = 30
+_MAX_NETWORK_ATTEMPTS = 3
+_RETRYABLE_HTTP_STATUS = {408, 425, 429, 500, 502, 503, 504}
 _MAX_METADATA_BYTES = 1024 * 1024
 _MAX_PACKAGE_BYTES = 512 * 1024 * 1024
 _MAX_UNPACKED_BYTES = 2 * 1024 * 1024 * 1024
@@ -91,20 +94,26 @@ def _read_url(
     headers = {'User-Agent': 'HarmonicaPlayer-App-Updater'}
     if accept:
         headers['Accept'] = accept
-    try:
-        with urlopen(Request(url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
-            data = response.read(limit + 1)
-    except HTTPError as exc:
-        if exc.code == 404 and allow_missing:
-            raise
-        if exc.code in (403, 429):
-            raise UpdateError('GitHub 更新接口暂时拒绝访问（可能请求过于频繁），请稍后重试') from exc
-        raise UpdateError(f'更新服务器返回 HTTP {exc.code}') from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        raise UpdateError(f'无法连接 GitHub 更新服务器：{getattr(exc, "reason", exc)}') from exc
-    if len(data) > limit:
-        raise UpdateError('更新数据超过允许大小，已取消更新')
-    return data
+    for attempt in range(_MAX_NETWORK_ATTEMPTS):
+        try:
+            with urlopen(Request(url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
+                data = response.read(limit + 1)
+        except HTTPError as exc:
+            if exc.code == 404 and allow_missing:
+                raise
+            if exc.code in (403, 429):
+                raise UpdateError('GitHub 更新接口暂时拒绝访问（可能请求过于频繁），请稍后重试') from exc
+            if exc.code in _RETRYABLE_HTTP_STATUS and attempt + 1 < _MAX_NETWORK_ATTEMPTS:
+                continue
+            raise UpdateError(f'更新服务器返回 HTTP {exc.code}') from exc
+        except (URLError, TimeoutError, OSError, IncompleteRead) as exc:
+            if attempt + 1 < _MAX_NETWORK_ATTEMPTS:
+                continue
+            raise UpdateError(f'无法连接 GitHub 更新服务器：{getattr(exc, "reason", exc)}') from exc
+        if len(data) > limit:
+            raise UpdateError('更新数据超过允许大小，已取消更新')
+        return data
+    raise UpdateError('无法连接 GitHub 更新服务器')
 
 
 def _safe_download_url(url: str) -> bool:
@@ -190,36 +199,64 @@ class ApplicationUpdater:
         if not _safe_download_url(release.download_url):
             raise UpdateError('程序更新包下载地址不安全，已取消下载')
         headers = {'User-Agent': 'HarmonicaPlayer-App-Updater'}
-        digest = hashlib.sha256()
-        downloaded = 0
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with urlopen(Request(release.download_url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
-                content_length = response.headers.get('Content-Length')
-                if (content_length and content_length.isdigit()
-                        and int(content_length) != release.size):
-                    raise UpdateError('程序更新包大小与发布清单不一致')
-                with destination.open('wb') as output:
-                    while True:
-                        chunk = response.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        downloaded += len(chunk)
-                        if downloaded > release.size or downloaded > _MAX_PACKAGE_BYTES:
-                            raise UpdateError('程序更新包超过允许大小，已取消下载')
-                        output.write(chunk)
-                        digest.update(chunk)
-                        if progress:
-                            progress(downloaded, release.size, release.asset_name)
-        except HTTPError as exc:
-            raise UpdateError(f'下载程序更新包失败：HTTP {exc.code}') from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise UpdateError(f'下载程序更新包失败：{getattr(exc, "reason", exc)}') from exc
-        if downloaded != release.size:
-            raise UpdateError('程序更新包下载不完整')
-        if digest.hexdigest() != release.sha256:
-            raise UpdateError('程序更新包 SHA-256 校验失败，已取消更新')
-        return destination
+        except OSError as exc:
+            raise UpdateError(f'无法创建更新包目录：{exc}') from exc
+        temporary = destination.with_name(f'.{destination.name}.part')
+        last_error: UpdateError | None = None
+        try:
+            for attempt in range(_MAX_NETWORK_ATTEMPTS):
+                digest = hashlib.sha256()
+                downloaded = 0
+                try:
+                    with urlopen(Request(release.download_url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
+                        content_length = response.headers.get('Content-Length')
+                        if (content_length and content_length.isdigit()
+                                and int(content_length) != release.size):
+                            raise UpdateError('程序更新包大小与发布清单不一致')
+                        with temporary.open('wb') as output:
+                            while True:
+                                chunk = response.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                downloaded += len(chunk)
+                                if downloaded > release.size or downloaded > _MAX_PACKAGE_BYTES:
+                                    raise UpdateError('程序更新包超过允许大小，已取消下载')
+                                output.write(chunk)
+                                digest.update(chunk)
+                                if progress:
+                                    progress(downloaded, release.size, release.asset_name)
+                    if downloaded != release.size:
+                        raise UpdateError(
+                            f'程序更新包下载不完整（{downloaded}/{release.size} 字节）')
+                    if digest.hexdigest() != release.sha256:
+                        raise UpdateError('程序更新包 SHA-256 校验失败，已取消更新')
+                except HTTPError as exc:
+                    last_error = UpdateError(f'下载程序更新包失败：HTTP {exc.code}')
+                    if exc.code not in _RETRYABLE_HTTP_STATUS or attempt + 1 == _MAX_NETWORK_ATTEMPTS:
+                        raise last_error from exc
+                except UpdateError as exc:
+                    last_error = exc
+                    if attempt + 1 == _MAX_NETWORK_ATTEMPTS:
+                        raise
+                except (URLError, TimeoutError, OSError, IncompleteRead) as exc:
+                    last_error = UpdateError(f'下载程序更新包失败：{getattr(exc, "reason", exc)}')
+                    if attempt + 1 == _MAX_NETWORK_ATTEMPTS:
+                        raise last_error from exc
+                else:
+                    try:
+                        os.replace(temporary, destination)
+                    except OSError as exc:
+                        raise UpdateError(f'保存程序更新包失败：{exc}') from exc
+                    return destination
+                temporary.unlink(missing_ok=True)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise last_error or UpdateError('下载程序更新包失败')
 
     def prepare_update(
         self,
