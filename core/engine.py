@@ -12,7 +12,7 @@ from .mapping import DEFAULT_GAP_MS, MIN_HOLD_MS, PREP_MS, PlayNote
 _GAP = DEFAULT_GAP_MS / 1000.0
 _PREP = PREP_MS / 1000.0
 _MIN_HOLD = MIN_HOLD_MS / 1000.0
-_MIN_SLOT = _PREP + _MIN_HOLD + _GAP
+_MIN_PLAYABLE = _PREP + _MIN_HOLD
 _TIME_EPSILON = 1e-9
 _POLL_INTERVAL = 0.005
 
@@ -221,7 +221,7 @@ class Player:
 
     def _play_on_timeline(self, start: float, end: float, note: PlayNote,
                           opts: PlaybackOptions) -> bool:
-        if end - start + _TIME_EPSILON < _MIN_SLOT:
+        if end - start + _TIME_EPSILON < _MIN_PLAYABLE:
             return False
         while True:
             try:

@@ -6,12 +6,14 @@ from math import isfinite
 from pathlib import Path
 
 from .midi_preprocess import (
+    MIDI_SUFFIXES,
     MidiAnalysisResult,
     MidiNoteEvent,
     MidiPreprocessOptions,
     preprocess_midi,
 )
 
+SCORE_SUFFIXES = (*MIDI_SUFFIXES, '.txt')
 _NOTE_OFFSETS = (0, 2, 4, 5, 7, 9, 11)
 _TXT_TOKEN = re.compile(r'([b#^]*)([0-8i])(-*)', re.IGNORECASE)
 
@@ -42,13 +44,17 @@ def load_score(
     source_sha256: str | None = None,
 ) -> Score:
     path = Path(path)
-    if path.suffix.lower() in ('.mid', '.midi'):
+    if is_midi_path(path):
         return load_midi(
             path, options=midi_options, cache_dir=cache_dir, source_sha256=source_sha256,
         )
     score = load_txt(path)
     score.source_sha256 = source_sha256
     return score
+
+
+def is_midi_path(path: str | Path) -> bool:
+    return Path(path).suffix.lower() in MIDI_SUFFIXES
 
 
 def load_midi(

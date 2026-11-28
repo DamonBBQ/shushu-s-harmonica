@@ -10,7 +10,7 @@ import mido
 
 from core.mapping import build_play_notes, to_action
 from core.midi_preprocess import MidiPreprocessOptions
-from core.score import ScoreEvent, load_midi, load_score, load_txt
+from core.score import SCORE_SUFFIXES, ScoreEvent, load_midi, load_score, load_txt
 from core.updater import RemoteScore, ScoreUpdater, UpdateError, git_blob_sha
 
 
@@ -142,6 +142,25 @@ class PlaybackPlanTests(unittest.TestCase):
         self.assertEqual(dropped, 0)
         self.assertEqual(len(notes), 2)
 
+    def test_short_note_is_extended_for_fast_playback_when_space_remains(self):
+        events = [ScoreEvent(60, 0, 0.06), ScoreEvent(62, 0.2, 0.2)]
+        notes, _, dropped = build_play_notes(events, speed=2)
+        self.assertEqual(dropped, 0)
+        self.assertAlmostEqual(notes[0].duration, 0.104)
+        self.assertAlmostEqual(notes[1].duration, 0.2)
+
+    def test_minimum_attack_can_use_the_tail_gap_as_margin(self):
+        notes, _, dropped = build_play_notes([ScoreEvent(60, 0, 0.06)])
+        self.assertEqual(dropped, 0)
+        self.assertEqual(len(notes), 1)
+        self.assertAlmostEqual(notes[0].duration, 0.06)
+
+    def test_short_note_without_space_is_still_dropped(self):
+        events = [ScoreEvent(60, 0, 0.06), ScoreEvent(62, 0.08, 0.08)]
+        notes, _, dropped = build_play_notes(events, speed=2)
+        self.assertEqual(notes, [])
+        self.assertEqual(dropped, 2)
+
     def test_auto_fit_accounts_for_manual_offset(self):
         events = [ScoreEvent(48, 0, 0.5), ScoreEvent(85, 0.5, 0.5)]
         _, corrected, _ = build_play_notes(events, transpose=12)
@@ -169,7 +188,7 @@ class ScoreUpdaterTests(unittest.TestCase):
         scores = Path(__file__).resolve().parents[1] / 'scores'
         manifest = json.loads((scores / '.git-scores.json').read_text(encoding='utf-8'))
         actual = {path.name for path in scores.iterdir()
-                  if path.suffix.lower() in ('.mid', '.midi', '.txt')}
+                  if path.suffix.lower() in SCORE_SUFFIXES}
         self.assertEqual(manifest['version'], 1)
         self.assertEqual(set(manifest['scores']), actual)
 

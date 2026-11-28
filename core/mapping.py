@@ -16,6 +16,7 @@ RANGE_HIGH = 85
 PREP_MS = 12
 MIN_HOLD_MS = 40
 DEFAULT_GAP_MS = 20
+_SHORT_NOTE_THRESHOLD = 0.072
 
 _NATURAL_KEY = {0: 0, 2: 1, 4: 2, 5: 3, 7: 4, 9: 5, 11: 6}
 _SHARP_BASE = {1: 0, 3: 2, 6: 5, 8: 7, 10: 9}
@@ -87,16 +88,25 @@ def build_play_notes(events: Iterable[ScoreEvent], transpose: int = 0,
     if not groups:
         return [], 0, 0
 
-    min_span = (PREP_MS + DEFAULT_GAP_MS + MIN_HOLD_MS) / 1000.0
+    min_span = (PREP_MS + MIN_HOLD_MS) / 1000.0
+    required_duration = min_span * speed
     playable: list[tuple[ScoreEvent, float]] = []
     for index, (_, candidates) in enumerate(groups):
         next_start = groups[index + 1][0] if index + 1 < len(groups) else inf
+        repairable: tuple[ScoreEvent, float] | None = None
         for candidate in candidates:
-            duration = min(candidate.duration, next_start - candidate.start)
-            # MIDI 秒数相减可能让刚好 72ms 的音略低于边界。
-            if duration / speed + 1e-9 >= min_span:
+            available = next_start - candidate.start
+            duration = min(candidate.duration, available)
+            if duration + 1e-9 >= required_duration:
                 playable.append((candidate, duration))
                 break
+            if (candidate.duration + 1e-9 < _SHORT_NOTE_THRESHOLD
+                    and available + 1e-9 >= required_duration
+                    and (repairable is None or candidate.duration > repairable[0].duration)):
+                repairable = (candidate, min(required_duration, available))
+        else:
+            if repairable is not None:
+                playable.append(repairable)
 
     applied = transpose
     if auto_fit:

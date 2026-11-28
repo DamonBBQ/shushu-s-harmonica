@@ -238,10 +238,10 @@ class MidiPreprocessTests(unittest.TestCase):
         self.assertNotEqual(changed.source_sha256, first.source_sha256)
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 3)
 
-        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '3'):
+        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '4'):
             upgraded = preprocess_midi(path, cache_dir=cache_dir)
         self.assertFalse(upgraded.cache_hit)
-        self.assertEqual(upgraded.algorithm_version, '3')
+        self.assertEqual(upgraded.algorithm_version, '4')
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 4)
 
     def test_parse_uses_the_same_snapshot_as_its_content_hash(self):
@@ -384,12 +384,153 @@ class MidiPreprocessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '没有可用音符'):
             preprocess_midi(path)
 
+    def test_sustain_pedal_extends_note_until_release(self):
+        midi = mido.MidiFile(ticks_per_beat=1000)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('control_change', control=64, value=127, time=0),
+            mido.Message('note_on', note=72, time=0),
+            mido.Message('note_off', note=72, time=100),
+            mido.Message('control_change', control=64, value=0, time=300),
+            mido.Message('note_on', note=74, time=100),
+            mido.Message('note_off', note=74, time=200),
+        ))
+        path = self.save(midi)
+
+        result = preprocess_midi(path)
+
+        self.assertAlmostEqual(result.events[0].duration, 0.2)
+        self.assertAlmostEqual(result.events[1].start, 0.25)
+        self.assertAlmostEqual(result.events[1].duration, 0.1)
+
+    def test_sustain_pedal_on_another_track_controls_the_melody_channel(self):
+        midi = mido.MidiFile(type=1, ticks_per_beat=1000)
+        control = midi.add_track()
+        melody = midi.add_track()
+        control.extend((
+            mido.Message('control_change', channel=0, control=64, value=127, time=0),
+            mido.Message('control_change', channel=0, control=64, value=0, time=1000),
+        ))
+        melody.extend((
+            mido.Message('note_on', channel=0, note=72, velocity=90, time=0),
+            mido.Message('note_off', channel=0, note=72, time=200),
+        ))
+        path = self.save(midi)
+
+        result = preprocess_midi(path)
+
+        self.assertEqual(result.selected.track, 1)
+        self.assertAlmostEqual(result.events[0].duration, 0.5)
+
+    def test_sustain_retrigger_closes_previous_note(self):
+        midi = mido.MidiFile(ticks_per_beat=1000)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('control_change', control=64, value=127, time=0),
+            mido.Message('note_on', note=72, time=0),
+            mido.Message('note_off', note=72, time=100),
+            mido.Message('note_on', note=72, time=100),
+            mido.Message('note_off', note=72, time=100),
+            mido.Message('control_change', control=64, value=0, time=100),
+        ))
+        path = self.save(midi)
+
+        result = preprocess_midi(path)
+
+        self.assertEqual(len(result.events), 2)
+        self.assertAlmostEqual(result.events[0].duration, 0.1)
+        self.assertAlmostEqual(result.events[1].start, 0.1)
+        self.assertAlmostEqual(result.events[1].duration, 0.1)
+
+    def test_chord_selection_uses_velocity_and_keeps_alternatives(self):
+        midi = mido.MidiFile(ticks_per_beat=1000)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('note_on', note=60, velocity=80, time=0),
+            mido.Message('note_off', note=60, time=100),
+            mido.Message('note_on', note=67, velocity=70, time=100),
+            mido.Message('note_on', note=71, velocity=110, time=0),
+            mido.Message('note_on', note=74, velocity=60, time=0),
+            mido.Message('note_off', note=67, time=200),
+            mido.Message('note_off', note=71, time=0),
+            mido.Message('note_off', note=74, time=0),
+            mido.Message('note_on', note=72, velocity=90, time=100),
+            mido.Message('note_off', note=72, time=100),
+        ))
+        path = self.save(midi)
+        cache_dir = self.directory / 'cache'
+
+        first = preprocess_midi(path, cache_dir=cache_dir)
+        cached = preprocess_midi(path, cache_dir=cache_dir)
+
+        self.assertEqual([event.pitch for event in first.events], [60, 71, 72])
+        self.assertEqual({item.pitch for item in first.events[1].alternatives}, {67, 74})
+        self.assertTrue(cached.cache_hit)
+        self.assertEqual(cached.events, first.events)
+
+    def test_chord_window_does_not_merge_non_overlapping_fast_notes(self):
+        midi = mido.MidiFile(ticks_per_beat=1000)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('note_on', note=60, time=0),
+            mido.Message('note_off', note=60, time=10),
+            mido.Message('note_on', note=62, time=5),
+            mido.Message('note_off', note=62, time=10),
+        ))
+        path = self.save(midi)
+
+        result = preprocess_midi(path)
+
+        self.assertEqual([event.pitch for event in result.events], [60, 62])
+
+    def test_mdi_alias_requires_a_real_midi_header(self):
+        midi = mido.MidiFile(ticks_per_beat=1000)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('note_on', note=72, time=0),
+            mido.Message('note_off', note=72, time=400),
+        ))
+        source = self.save(midi)
+        mdi_path = self.directory / 'renamed.mdi'
+        mdi_path.write_bytes(source.read_bytes())
+
+        self.assertEqual([event.pitch for event in load_midi(mdi_path).events], [72])
+        mdi_path.write_bytes(b'%PDF-1.7 not a midi file')
+        with self.assertRaisesRegex(ValueError, '不是有效的 MIDI 文件'):
+            load_midi(mdi_path)
+
+    def test_rmi_container_extracts_the_midi_data_chunk(self):
+        midi = mido.MidiFile(ticks_per_beat=1000)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('note_on', note=76, time=0),
+            mido.Message('note_off', note=76, time=400),
+        ))
+        source = self.save(midi)
+        midi_data = source.read_bytes()
+        padding = b'\0' if len(midi_data) & 1 else b''
+        body = b'RMIDdata' + len(midi_data).to_bytes(4, 'little') + midi_data + padding
+        rmi_path = self.directory / 'container.rmi'
+        rmi_path.write_bytes(b'RIFF' + len(body).to_bytes(4, 'little') + body)
+
+        self.assertEqual([event.pitch for event in load_midi(rmi_path).events], [76])
+        rmi_path.write_bytes(b'RIFF' + (4).to_bytes(4, 'little') + b'RMID')
+        with self.assertRaisesRegex(ValueError, '缺少 MIDI 数据块'):
+            load_midi(rmi_path)
+
+    def test_oversized_midi_is_rejected_before_parsing(self):
+        path = self.directory / 'large.mid'
+        path.write_bytes(b'MThd' + b'0' * 20)
+        with patch('core.midi_preprocess._MAX_MIDI_BYTES', 8):
+            with self.assertRaisesRegex(ValueError, '超过 64 MiB'):
+                preprocess_midi(path)
+
     def test_content_hash_is_stable(self):
         path = self.directory / 'hash.mid'
         path.write_bytes(b'MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60')
         self.assertEqual(sha256_file(path), sha256_file(path))
         self.assertEqual(len(sha256_file(path)), 64)
-        self.assertEqual(MIDI_PREPROCESS_VERSION, '2')
+        self.assertEqual(MIDI_PREPROCESS_VERSION, '3')
 
 
 if __name__ == '__main__':

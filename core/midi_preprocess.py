@@ -1,20 +1,23 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import io
 import json
 import math
 import os
 import statistics
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
 import mido
 
-MIDI_PREPROCESS_VERSION = '2'
+MIDI_PREPROCESS_VERSION = '3'
+MIDI_SUFFIXES = ('.mid', '.midi', '.mdi', '.rmi')
+_MAX_MIDI_BYTES = 64 * 1024 * 1024
 _CHORD_WINDOW = 0.03
 _SHORT_NOTE_THRESHOLD = 0.072
 _SHORT_NOTE_TARGET = 0.080
@@ -189,6 +192,8 @@ def preprocess_midi(
     elif isinstance(options, Mapping):
         options = MidiPreprocessOptions.from_dict(options)
     snapshot = path.read_bytes()
+    if len(snapshot) > _MAX_MIDI_BYTES:
+        raise ValueError('MIDI 文件超过 64 MiB 限制，请先拆分或精简后再导入')
     source_hash = hashlib.sha256(snapshot).hexdigest()
     if source_sha256 is not None and source_sha256 != source_hash:
         raise ValueError('曲谱文件已变化，请重新选择后再解析')
@@ -198,7 +203,7 @@ def preprocess_midi(
         if cached is not None:
             return cached
 
-    midi = mido.MidiFile(file=io.BytesIO(snapshot))
+    midi = mido.MidiFile(file=io.BytesIO(_midi_payload(snapshot)))
     if midi.type == 2:
         raise ValueError('不支持 type 2（异步多轨）MIDI 文件')
     if midi.ticks_per_beat <= 0:
@@ -291,44 +296,103 @@ def preprocess_midi(
     return result
 
 
+def _midi_payload(snapshot: bytes) -> bytes:
+    if snapshot.startswith(b'MThd'):
+        return snapshot
+    if len(snapshot) < 12 or snapshot[:4] != b'RIFF' or snapshot[8:12] != b'RMID':
+        raise ValueError('不是有效的 MIDI 文件：未找到 MThd 文件头或 RIFF/RMID 容器')
+    declared_size = int.from_bytes(snapshot[4:8], 'little')
+    limit = min(len(snapshot), declared_size + 8)
+    offset = 12
+    while offset + 8 <= limit:
+        chunk_type = snapshot[offset:offset + 4]
+        chunk_size = int.from_bytes(snapshot[offset + 4:offset + 8], 'little')
+        start = offset + 8
+        end = start + chunk_size
+        if end > limit:
+            raise ValueError('RIFF/RMID 容器长度损坏，已取消解析')
+        if chunk_type == b'data':
+            if chunk_size == 0:
+                raise ValueError('RIFF/RMID 容器中没有 MIDI 数据')
+            return snapshot[start:end]
+        offset = end + (chunk_size & 1)
+    raise ValueError('RIFF/RMID 容器缺少 MIDI 数据块')
+
+
 def _parse_streams(midi: mido.MidiFile) -> tuple[list[_Stream], list[tuple[int, int, int, int]], int]:
     streams: dict[tuple[int, int], _Stream] = {}
     programs: dict[tuple[int, int], int] = {}
     tempo_events: list[tuple[int, int, int, int]] = []
+    active: dict[tuple[int, int, int], _RawNote] = {}
+    sustained: dict[int, list[tuple[tuple[int, int], _RawNote]]] = {}
+    pedal_down: set[int] = set()
     track_end = 0
-    for track_index, track in enumerate(midi.tracks):
-        tick = 0
+    track_names: list[str] = []
+    for track in midi.tracks:
         track_name = ''
-        active: dict[tuple[int, int], _RawNote] = {}
+        for message in track:
+            if message.type in ('track_name', 'set_track_name') and message.name.strip():
+                track_name = message.name.strip()
+        track_names.append(track_name)
+
+    def timed_messages(track_index: int, track):
+        tick = 0
         for message_index, message in enumerate(track):
             tick += message.time
-            if message.type == 'set_tempo':
-                tempo_events.append((tick, track_index, message_index, message.tempo))
-            elif message.type in ('track_name', 'set_track_name'):
-                if message.name.strip():
-                    track_name = message.name.strip()
-            elif message.type == 'program_change' and message.channel != 9:
-                programs[(track_index, message.channel)] = message.program
-            elif message.type in ('note_on', 'note_off') and message.channel != 9:
-                key = (track_index, message.channel)
-                stream = streams.setdefault(key, _Stream(track_index, message.channel, track_name))
-                if not stream.track_name and track_name:
-                    stream.track_name = track_name
-                program = programs.get(key, 0)
-                is_on = message.type == 'note_on' and message.velocity > 0
-                note_key = (message.channel, message.note)
-                previous = active.pop(note_key, None)
-                if previous is not None:
+            yield tick, track_index, message_index, message
+
+    merged = heapq.merge(*(timed_messages(index, track) for index, track in enumerate(midi.tracks)))
+    for tick, track_index, message_index, message in merged:
+        track_end = max(track_end, tick)
+        if message.type == 'set_tempo':
+            tempo_events.append((tick, track_index, message_index, message.tempo))
+        elif message.type == 'program_change' and message.channel != 9:
+            programs[(track_index, message.channel)] = message.program
+        elif (message.type == 'control_change' and message.channel != 9
+              and message.control == 64):
+            channel = message.channel
+            if message.value >= 64:
+                pedal_down.add(channel)
+            else:
+                pedal_down.discard(channel)
+                for key, note in sustained.pop(channel, ()):
+                    note.end_tick = tick
+                    streams[key].raw_notes.append(note)
+        elif message.type in ('note_on', 'note_off') and message.channel != 9:
+            channel = message.channel
+            key = (track_index, channel)
+            stream = streams.setdefault(
+                key, _Stream(track_index, channel, track_names[track_index]),
+            )
+            program = programs.get(key, 0)
+            is_on = message.type == 'note_on' and message.velocity > 0
+            note_key = (track_index, channel, message.note)
+            previous = active.pop(note_key, None)
+            if previous is not None:
+                if channel in pedal_down:
+                    sustained.setdefault(channel, []).append((key, previous))
+                else:
                     previous.end_tick = tick
                     stream.raw_notes.append(previous)
-                if is_on:
-                    active[note_key] = _RawNote(message.note, tick, None, message.velocity)
-                    stream.program_counts[program] += 1
-        for (channel, _pitch), note in active.items():
-            stream = streams[(track_index, channel)]
-            stream.raw_notes.append(note)
-        track_end = max(track_end, tick)
-    return list(streams.values()), sorted(tempo_events), track_end
+            if is_on:
+                pending = sustained.get(channel)
+                if pending:
+                    for index, (pending_key, note) in enumerate(pending):
+                        if pending_key == key and note.pitch == message.note:
+                            pending.pop(index)
+                            note.end_tick = tick
+                            stream.raw_notes.append(note)
+                            break
+                    if not pending:
+                        sustained.pop(channel, None)
+                active[note_key] = _RawNote(message.note, tick, None, message.velocity)
+                stream.program_counts[program] += 1
+    for (track_index, channel, _pitch), note in active.items():
+        streams[(track_index, channel)].raw_notes.append(note)
+    for pending in sustained.values():
+        for key, note in pending:
+            streams[key].raw_notes.append(note)
+    return list(streams.values()), tempo_events, track_end
 
 
 def _build_time_map(
@@ -489,18 +553,54 @@ def _confidence_level(confidence: float) -> str:
 
 
 def _monophonicize(notes: list[MidiNoteEvent]) -> list[MidiNoteEvent]:
-    ordered = sorted(notes, key=lambda note: (note.start_tick, -note.pitch, -note.duration))
-    chosen: list[MidiNoteEvent] = []
+    ordered = sorted(notes, key=lambda note: (note.start, note.start_tick, note.pitch))
+    groups: list[list[MidiNoteEvent]] = []
     for note in ordered:
-        if chosen and note.start_tick == chosen[-1].start_tick:
+        if not groups:
+            groups.append([note])
             continue
-        chosen.append(note)
+        anchor = groups[-1][0]
+        overlap = min(anchor.start + anchor.duration, note.start + note.duration) - note.start
+        overlaps_enough = overlap + 1e-9 >= 0.5 * min(anchor.duration, note.duration)
+        if (note.start - anchor.start <= _CHORD_WINDOW + 1e-9
+                and (note.start_tick == anchor.start_tick or overlaps_enough)):
+            groups[-1].append(note)
+        else:
+            groups.append([note])
+
+    centers = [statistics.median(note.pitch for note in group) for group in groups]
+    chosen: list[MidiNoteEvent] = []
+    previous_pitch: int | None = None
+    for index, group in enumerate(groups):
+        next_center = centers[index + 1] if index + 1 < len(centers) else None
+        ranked = sorted(
+            group,
+            key=lambda note: _chord_note_score(note, group, previous_pitch, next_center),
+            reverse=True,
+        )
+        selected = ranked[0]
+        chosen.append(replace(selected, alternatives=tuple(ranked[1:])))
+        previous_pitch = selected.pitch
+
     events = []
     for index, note in enumerate(chosen):
         next_start = chosen[index + 1].start if index + 1 < len(chosen) else math.inf
         duration = min(note.duration, max(0.0, next_start - note.start))
-        events.append(replace(note, duration=duration, alternatives=()))
+        events.append(replace(note, duration=duration))
     return events
+
+
+def _chord_note_score(note: MidiNoteEvent, group: list[MidiNoteEvent],
+                      previous_pitch: int | None, next_center: float | None) -> float:
+    pitches = [item.pitch for item in group]
+    register = max(0.0, 1.0 - abs(note.pitch - 72) / 36)
+    score = 4.0 * note.velocity / 127 + 2.0 * register
+    score += 0.25 * (note.pitch - min(pitches))
+    if previous_pitch is not None:
+        score -= 4.0 * min(1.0, abs(note.pitch - previous_pitch) / 24)
+    if next_center is not None:
+        score -= 2.0 * min(1.0, abs(note.pitch - next_center) / 24)
+    return score
 
 
 def _repair_short_notes(events: list[MidiNoteEvent]) -> tuple[list[MidiNoteEvent], int, int]:
@@ -643,9 +743,13 @@ def _read_cache(
             else:
                 if selected != candidates[0] or level != _confidence_level(confidence):
                     return None
-            if any(not selected.pitch_low <= event.pitch <= selected.pitch_high or event.alternatives
-                   for event in events):
-                return None
+            for event in events:
+                if not selected.pitch_low <= event.pitch <= selected.pitch_high:
+                    return None
+                if any(not selected.pitch_low <= item.pitch <= selected.pitch_high
+                       or item.start < event.start - _CHORD_WINDOW - 1e-9
+                       for item in event.alternatives):
+                    return None
         return MidiAnalysisResult(
             name=name,
             events=events,

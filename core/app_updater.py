@@ -18,6 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from core.midi_preprocess import MIDI_SUFFIXES
 from core.updater import ScoreUpdater, UpdateError
 from core.version import __version__
 
@@ -370,7 +371,7 @@ class ApplicationUpdater:
                 if source.name == '.update-backups' and source.is_dir():
                     shutil.copytree(source, packaged_scores / source.name, dirs_exist_ok=True)
                     continue
-                if source.suffix.lower() not in ('.txt', '.mid', '.midi') or not source.is_file():
+                if source.suffix.lower() not in (*MIDI_SUFFIXES, '.txt') or not source.is_file():
                     continue
                 shutil.copy2(source, packaged_scores / source.name)
                 if source.name in packaged_managed:

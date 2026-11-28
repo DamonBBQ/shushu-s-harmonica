@@ -14,13 +14,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from core.score import load_score
+from core.score import SCORE_SUFFIXES, load_score
 
 _REPOSITORY = 'DamonBBQ/shushu-s-harmonica'
 _BRANCH = 'main'
 _API_URL = f'https://api.github.com/repos/{_REPOSITORY}/contents/scores?ref={_BRANCH}'
 _RAW_ROOT = f'https://raw.githubusercontent.com/{_REPOSITORY}/{_BRANCH}/scores'
-_SCORE_SUFFIXES = ('.mid', '.midi', '.txt')
 _MANIFEST_NAME = '.git-scores.json'
 _TIMEOUT_SECONDS = 20
 _MAX_MANIFEST_BYTES = 1024 * 1024
@@ -103,7 +102,7 @@ def _fetch_remote_scores() -> tuple[RemoteScore, ...]:
         if not isinstance(entry, dict) or entry.get('type') != 'file':
             continue
         name = entry.get('name')
-        if not isinstance(name, str) or Path(name).suffix.lower() not in _SCORE_SUFFIXES:
+        if not isinstance(name, str) or Path(name).suffix.lower() not in SCORE_SUFFIXES:
             continue
         if name in ('.', '..') or '/' in name or '\\' in name or Path(name).name != name:
             raise UpdateError('更新清单包含不安全的文件名，已取消更新')
@@ -116,7 +115,7 @@ def _fetch_remote_scores() -> tuple[RemoteScore, ...]:
         scores.append(RemoteScore(name=name, blob_sha=blob_sha.lower(), size=size))
 
     if not scores:
-        raise UpdateError('GitHub 曲库中没有可更新的 TXT、MID 或 MIDI 文件')
+        raise UpdateError('GitHub 曲库中没有可更新的 TXT、MID、MIDI、MDI 或 RMI 文件')
     return tuple(sorted(scores, key=lambda score: score.name.casefold()))
 
 
@@ -256,7 +255,7 @@ class ScoreUpdater:
 
         managed: set[str] = set()
         for name in data['scores']:
-            if (not isinstance(name, str) or Path(name).suffix.lower() not in _SCORE_SUFFIXES
+            if (not isinstance(name, str) or Path(name).suffix.lower() not in SCORE_SUFFIXES
                     or '/' in name or '\\' in name or Path(name).name != name):
                 raise UpdateError('Git 曲目清单包含无效文件名，已取消更新')
             managed.add(name)
