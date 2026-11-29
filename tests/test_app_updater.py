@@ -52,8 +52,8 @@ class ApplicationUpdaterTests(unittest.TestCase):
             tag=f'v{version}',
             asset_name=f'HarmonicaPlayer-{version}-windows-x64.zip',
             download_url=(
-                f'https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/'
-                f'v{version}/HarmonicaPlayer-{version}-windows-x64.zip'),
+                'https://api.github.com/repos/DamonBBQ/shushu-s-harmonica/'
+                f'releases/assets/{1000 + int(version.split(".")[-1])}'),
             size=len(data),
             sha256=hashlib.sha256(data).hexdigest(),
         )
@@ -61,15 +61,22 @@ class ApplicationUpdaterTests(unittest.TestCase):
     @staticmethod
     def metadata(release):
         asset = release.asset_name
+        asset_id = int(release.download_url.rsplit('/', 1)[-1])
+        checksum_url = release.download_url.rsplit('/', 1)[0] + f'/{asset_id + 1}'
         return {
             'tag_name': release.tag,
             'draft': False,
             'prerelease': False,
             'assets': [
-                {'name': asset, 'size': release.size,
-                 'browser_download_url': release.download_url},
+                {'name': asset, 'size': release.size, 'url': release.download_url,
+                 'browser_download_url': (
+                     'https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/'
+                     f'{release.tag}/{asset}')},
                 {'name': f'{asset}.sha256', 'size': 65,
-                 'browser_download_url': f'{release.download_url}.sha256'},
+                 'url': checksum_url,
+                 'browser_download_url': (
+                     'https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/'
+                     f'{release.tag}/{asset}.sha256')},
             ],
         }
 
@@ -83,8 +90,9 @@ class ApplicationUpdaterTests(unittest.TestCase):
         release = self.release()
         with patch('core.app_updater._read_url', side_effect=(
                 json.dumps(self.metadata(release)).encode('utf-8'),
-                f'{release.sha256}  {release.asset_name}\n'.encode('ascii'))):
+                f'{release.sha256}  {release.asset_name}\n'.encode('ascii'))) as reader:
             self.assertEqual(self.updater.check_for_update('1.0.0'), release)
+        self.assertEqual(reader.call_args_list[1].kwargs['accept'], 'application/octet-stream')
 
     def test_check_returns_none_without_a_release(self):
         error = HTTPError('https://github.com', 404, 'Not Found', {}, None)
@@ -107,7 +115,16 @@ class ApplicationUpdaterTests(unittest.TestCase):
     def test_check_rejects_untrusted_download_host(self):
         release = self.release()
         metadata = self.metadata(release)
-        metadata['assets'][0]['browser_download_url'] = 'https://example.com/update.zip'
+        metadata['assets'][0]['url'] = 'https://example.com/update.zip'
+        with patch('core.app_updater._read_url', return_value=json.dumps(metadata).encode()):
+            with self.assertRaisesRegex(UpdateError, '不安全'):
+                self.updater.check_for_update('1.0.0')
+
+    def test_check_rejects_untrusted_api_asset_path(self):
+        release = self.release()
+        metadata = self.metadata(release)
+        metadata['assets'][0]['url'] = (
+            'https://api.github.com/repos/another-owner/another-repo/releases/assets/123')
         with patch('core.app_updater._read_url', return_value=json.dumps(metadata).encode()):
             with self.assertRaisesRegex(UpdateError, '不安全'):
                 self.updater.check_for_update('1.0.0')
@@ -126,8 +143,9 @@ class ApplicationUpdaterTests(unittest.TestCase):
         destination = self.root / 'update.zip'
         progress = []
         with patch('core.app_updater.urlopen', return_value=Response(
-                data, {'Content-Length': str(len(data))})):
+                data, {'Content-Length': str(len(data))})) as opener:
             self.updater.download(release, destination, lambda *args: progress.append(args))
+        self.assertEqual(opener.call_args.args[0].get_header('Accept'), 'application/octet-stream')
         self.assertEqual(destination.read_bytes(), data)
         self.assertEqual(progress, [(len(data), len(data), release.asset_name)])
 

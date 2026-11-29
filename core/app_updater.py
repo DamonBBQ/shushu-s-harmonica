@@ -119,7 +119,13 @@ def _read_url(
 
 def _safe_download_url(url: str) -> bool:
     parsed = urlsplit(url)
-    return parsed.scheme == 'https' and parsed.hostname == 'github.com' and not parsed.username
+    if parsed.scheme != 'https' or parsed.username or parsed.password:
+        return False
+    if parsed.hostname == 'api.github.com':
+        return re.fullmatch(
+            rf'/repos/{re.escape(_REPOSITORY)}/releases/assets/\d+', parsed.path) is not None
+    return parsed.hostname == 'github.com' and parsed.path.startswith(
+        f'/{_REPOSITORY}/releases/download/')
 
 
 class ApplicationUpdater:
@@ -164,7 +170,7 @@ class ApplicationUpdater:
         if package is None:
             return None
 
-        download_url = package.get('browser_download_url')
+        download_url = package.get('url')
         size = package.get('size')
         if not isinstance(download_url, str) or not _safe_download_url(download_url):
             raise UpdateError('程序更新包下载地址不安全，已取消更新')
@@ -173,11 +179,12 @@ class ApplicationUpdater:
 
         checksum_asset = next((asset for asset in assets
                                if isinstance(asset, dict) and asset.get('name') == f'{asset_name}.sha256'), None)
-        checksum_url = checksum_asset.get('browser_download_url') if checksum_asset else None
+        checksum_url = checksum_asset.get('url') if checksum_asset else None
         if not isinstance(checksum_url, str) or not _safe_download_url(checksum_url):
             raise UpdateError('程序更新包缺少有效的 SHA-256 校验文件')
         try:
-            checksum_data = _read_url(checksum_url, 4096).decode('ascii', errors='strict').split()
+            checksum_data = _read_url(
+                checksum_url, 4096, accept='application/octet-stream').decode('ascii', errors='strict').split()
         except UnicodeDecodeError as exc:
             raise UpdateError('程序更新包的 SHA-256 校验文件无法解析') from exc
         if not checksum_data or _SHA256.fullmatch(checksum_data[0]) is None:
@@ -199,7 +206,10 @@ class ApplicationUpdater:
     ) -> Path:
         if not _safe_download_url(release.download_url):
             raise UpdateError('程序更新包下载地址不安全，已取消下载')
-        headers = {'User-Agent': 'HarmonicaPlayer-App-Updater'}
+        headers = {
+            'User-Agent': 'HarmonicaPlayer-App-Updater',
+            'Accept': 'application/octet-stream',
+        }
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
