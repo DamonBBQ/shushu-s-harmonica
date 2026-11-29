@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 import mido
 
-MIDI_PREPROCESS_VERSION = '6'
+MIDI_PREPROCESS_VERSION = '7'
 MIDI_SUFFIXES = ('.mid', '.midi', '.mdi', '.rmi')
 _MAX_MIDI_BYTES = 64 * 1024 * 1024
 _SMPTE_FRAME_RATES = {
@@ -416,16 +416,40 @@ def _parse_streams(midi: mido.MidiFile) -> tuple[list[_Stream], list[tuple[int, 
             tempo_events.append((tick, track_index, message_index, message.tempo))
         elif message.type == 'program_change' and message.channel != 9:
             programs[(track_index, message.channel)] = message.program
-        elif (message.type == 'control_change' and message.channel != 9
-              and message.control == 64):
+        elif message.type == 'control_change' and message.channel != 9:
             channel = message.channel
-            if message.value >= 64:
-                pedal_down.add(channel)
-            else:
+            if message.control == 64:
+                if message.value >= 64:
+                    pedal_down.add(channel)
+                else:
+                    pedal_down.discard(channel)
+                    for key, note in sustained.pop(channel, ()):
+                        note.end_tick = tick
+                        streams[key].raw_notes.append(note)
+            elif message.control == 120:
+                for key, note in sustained.pop(channel, ()):
+                    note.end_tick = tick
+                    streams[key].raw_notes.append(note)
+                for note_key, note in list(active.items()):
+                    if note_key[1] == channel:
+                        active.pop(note_key)
+                        note.end_tick = tick
+                        streams[(note_key[0], channel)].raw_notes.append(note)
+            elif message.control == 121:
                 pedal_down.discard(channel)
                 for key, note in sustained.pop(channel, ()):
                     note.end_tick = tick
                     streams[key].raw_notes.append(note)
+            elif message.control == 123:
+                for note_key, note in list(active.items()):
+                    if note_key[1] == channel:
+                        active.pop(note_key)
+                        key = (note_key[0], channel)
+                        if channel in pedal_down:
+                            sustained.setdefault(channel, []).append((key, note))
+                        else:
+                            note.end_tick = tick
+                            streams[key].raw_notes.append(note)
         elif message.type in ('note_on', 'note_off') and message.channel != 9:
             channel = message.channel
             key = (track_index, channel)

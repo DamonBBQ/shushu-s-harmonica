@@ -12,7 +12,7 @@
 
 自制简谱和 MIDI 的文件要求见 [曲谱与演奏规则](SCORE_FORMAT.md)。准备好曲谱后，按 [演奏与操作](PLAYBACK.md) 试奏。
 
-MIDI 复制到曲库后会在后台自动预处理：拆分候选声部、选择旋律、按绝对时间合并轨道事件并处理跨轨 CC64 延音踏板，并修复可延长的短音。近同拍和弦会结合力度、音区和前后旋律连续性选择主音，其余候选保留用于手动切轨与缓存校验。文件大小限制为 64 MiB，RIFF/RMID 中的 MIDI 数据会先提取再解析；支持 PPQ 和 SMPTE（24/25/29.97/30 fps）时间基准，SMPTE 使用固定帧时钟，BPM 仅作元数据。结果缓存到系统 AppData 目录，算法版本升级后旧缓存自动失效。程序不会修改原始 MIDI，也不会在 `scores/` 中生成衍生 MIDI 或缓存文件。曲谱信息下方显示所选声部和置信度；点击「MIDI 声部…」可手动指定轨道/通道、恢复自动识别或使用旧版合并模式。手动选择按文件 SHA-256 保存，文件内容变化后自动失效。点击「MIDI 适配/导出…」可查看时间基准、BPM、拍号、调号、起音与复调分析，选择自动或固定整体八度，并将当前旋律导出为保留原时间基准的单轨单音 MIDI；导出文件必须放在 `scores/` 之外，原始 MIDI 不会被修改。
+MIDI 复制到曲库后会在后台自动预处理：拆分候选声部、选择旋律、按绝对时间合并轨道事件并处理跨轨 CC64 延音踏板与 CC120/121/123 通道模式控制消息，并修复可延长的短音。近同拍和弦会结合力度、音区和前后旋律连续性选择主音，其余候选保留用于手动切轨与缓存校验。文件大小限制为 64 MiB，RIFF/RMID 中的 MIDI 数据会先提取再解析；支持 PPQ 和 SMPTE（24/25/29.97/30 fps）时间基准，SMPTE 使用固定帧时钟，BPM 仅作元数据。结果缓存到系统 AppData 目录，算法版本升级后旧缓存自动失效。程序不会修改原始 MIDI，也不会在 `scores/` 中生成衍生 MIDI 或缓存文件。曲谱信息下方显示所选声部和置信度；点击「MIDI 声部…」可手动指定轨道/通道、恢复自动识别或使用旧版合并模式。手动选择按文件 SHA-256 保存，文件内容变化后自动失效。点击「MIDI 适配/导出…」可查看时间基准、BPM、拍号、调号、起音与复调分析，选择自动或固定整体八度，并将当前旋律导出为保留原时间基准的单轨单音 MIDI；导出文件必须放在 `scores/` 之外，原始 MIDI 不会被修改。
 
 ## 检查更新
 
@@ -39,6 +39,10 @@ MIDI 复制到曲库后会在后台自动预处理：拆分候选声部、选择
 - [MIDI Association Standard MIDI Files（RP-001）](https://midi.org/standard-midi-files/)：核对 MThd 的 16 位 division、SMPTE 符号帧率编码与每帧 tick 数；[Oracle Java Sound 时序说明](https://docs.oracle.com/javase/8/docs/technotes/guides/sound/programmer_guide/chapter11.html)用于交叉验证绝对帧时钟不受 tempo 影响。
 - [mido `d261ee4`](https://github.com/mido/mido/blob/d261ee41db32717fb73dfaa14162159fb6529ef5/mido/midifiles/midifiles.py#L102-L113)，[MIT 许可证](https://github.com/mido/mido/blob/d261ee41db32717fb73dfaa14162159fb6529ef5/LICENSE)：核对 SMF 文件头与 mido 对负 division 的保留能力。其 `tick2second` 面向 PPQN/tempo，因此本项目的 SMPTE 时钟自行实现，未复制代码。
 - [pretty_midi `0df351f`](https://github.com/craffel/pretty-midi/blob/0df351ff2949ef80e788343e952fe15e473f0cde/pretty_midi/pretty_midi.py#L91-L185)，[MIT 许可证](https://github.com/craffel/pretty-midi/blob/0df351ff2949ef80e788343e952fe15e473f0cde/LICENSE.txt)：核对 resolution 与 tick scale 的 PPQN 假设，确认不能直接用于 SMPTE 时长换算；仅借鉴标准语义，未复制代码。
+- [MIDI Association Control Change 表](https://midi.org/midi-1-0-control-change-messages/)核对 CC120 All Sound Off、CC121 Reset All Controllers、CC123 All Notes Off 的名称与固定数据值 0；[MIDI 1.0 Detailed Specification 4.2.1 镜像](http://www.hamptonsailer.com/Synth/MIDI_1-0_Detailed_Specification_96-1-4.pdf)第 24–25 页与附录 A-5 用于核对活动音、延音和踏板状态的不同生命周期。
+- [mido 1.3.3 `ports.py`](https://github.com/mido/mido/blob/7313549206d95ab8e14d24f91b502fac0264a8e2/mido/ports.py#L40-L59)，[MIT 许可证](https://github.com/mido/mido/blob/7313549206d95ab8e14d24f91b502fac0264a8e2/LICENSE)：其 reset 发送 CC123、panic 发送 CC120，作为控制编号与通道范围的交叉参考；不跟踪文件中的音符，未复制代码。
+- [pretty_midi 0.2.11](https://github.com/craffel/pretty-midi/blob/646f7d3b938ba8216f9dd5c4d3f23d017fa0d22e/pretty_midi/pretty_midi.py#L280-L440)，[MIT 许可证](https://github.com/craffel/pretty-midi/blob/646f7d3b938ba8216f9dd5c4d3f23d017fa0d22e/LICENSE.txt)：核对 velocity 为 0 的 note_on 语义及 CC120/121/123 的保留方式，仅借鉴标准语义，未复制代码。
+- [FluidSynth v2.4.7 通道模式处理](https://github.com/FluidSynth/fluidsynth/blob/45f2a79f4265dcc4f98cfbafdb10727fb1c0d411/src/synth/fluid_synth.c#L1791-L1838)与 [CC121 回归测试](https://github.com/FluidSynth/fluidsynth/blob/45f2a79f4265dcc4f98cfbafdb10727fb1c0d411/test/test_synth_reset_cc.c)确认 CC121 必须释放被踏板保持的音；[问题 #1049](https://github.com/FluidSynth/fluidsynth/issues/1049)记录了只清踏板造成的反例。该项目为 LGPL-2.1+，本项目未复制或修改其代码。
 - RIFF/RMID 的奇数 chunk 补零与 `data` 子块提取参考 [RIFF 规范镜像](https://www.aelius.com/njh/wavemetatools/doc/riffmci.pdf)和 [Drumstick RMID 文档](https://drumstick.sourceforge.io/docs/group__RMID.html)；仓库测试使用按规范生成的明确样本，不执行第三方远端代码。
 
 ## 当前曲谱版本

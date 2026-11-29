@@ -311,10 +311,10 @@ class MidiPreprocessTests(unittest.TestCase):
         self.assertNotEqual(changed.source_sha256, first.source_sha256)
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 3)
 
-        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '7'):
+        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '8'):
             upgraded = preprocess_midi(path, cache_dir=cache_dir)
         self.assertFalse(upgraded.cache_hit)
-        self.assertEqual(upgraded.algorithm_version, '7')
+        self.assertEqual(upgraded.algorithm_version, '8')
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 4)
 
     def test_parse_uses_the_same_snapshot_as_its_content_hash(self):
@@ -515,6 +515,123 @@ class MidiPreprocessTests(unittest.TestCase):
         self.assertAlmostEqual(result.events[1].start, 0.1)
         self.assertAlmostEqual(result.events[1].duration, 0.1)
 
+    def test_all_sound_off_ends_active_and_sustained_notes_without_releasing_pedal(self):
+        midi = mido.MidiFile(ticks_per_beat=500)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('control_change', control=64, value=127),
+            mido.Message('note_on', note=72, time=0),
+            mido.Message('note_off', note=72, time=100),
+            mido.Message('note_on', note=74, time=100),
+            mido.Message('control_change', control=120, value=127, time=100),
+            mido.Message('note_on', note=76, time=100),
+            mido.Message('note_off', note=76, time=100),
+            mido.Message('control_change', control=64, value=0, time=100),
+            mido.Message('note_on', note=78, time=100),
+            mido.Message('note_off', note=78, time=100),
+        ))
+        path = self.save(midi)
+
+        result = preprocess_midi(path, MidiPreprocessOptions(mode='legacy'))
+
+        self.assertEqual([event.pitch for event in result.events], [72, 74, 76, 78])
+        for event, start, duration in zip(
+                result.events, (0.0, 0.2, 0.4, 0.7), (0.3, 0.1, 0.2, 0.1)):
+            self.assertAlmostEqual(event.start, start)
+            self.assertAlmostEqual(event.duration, duration)
+
+    def test_reset_all_controllers_releases_sustain_but_not_held_notes(self):
+        midi = mido.MidiFile(ticks_per_beat=500)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('control_change', control=64, value=127),
+            mido.Message('note_on', note=72, time=0),
+            mido.Message('note_off', note=72, time=100),
+            mido.Message('note_on', note=74, time=100),
+            mido.Message('control_change', control=121, value=127, time=100),
+            mido.Message('note_off', note=74, time=100),
+            mido.Message('note_on', note=76, time=100),
+            mido.Message('note_off', note=76, time=100),
+            mido.Message('control_change', control=64, value=0, time=100),
+        ))
+        path = self.save(midi)
+
+        result = preprocess_midi(path, MidiPreprocessOptions(mode='legacy'))
+
+        self.assertEqual([event.pitch for event in result.events], [72, 74, 76])
+        self.assertAlmostEqual(result.events[0].duration, 0.3)
+        self.assertAlmostEqual(result.events[1].start, 0.2)
+        self.assertAlmostEqual(result.events[1].duration, 0.2)
+        self.assertAlmostEqual(result.events[2].start, 0.5)
+        self.assertAlmostEqual(result.events[2].duration, 0.1)
+
+    def test_all_notes_off_ends_held_notes_without_sustain(self):
+        midi = mido.MidiFile(ticks_per_beat=500)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('note_on', note=72),
+            mido.Message('control_change', control=123, value=127, time=100),
+            mido.Message('note_on', note=74, time=100),
+            mido.Message('note_off', note=74, time=100),
+        ))
+        path = self.save(midi)
+
+        result = preprocess_midi(path, MidiPreprocessOptions(short_note_strategy='keep'))
+
+        self.assertEqual([event.pitch for event in result.events], [72, 74])
+        for event, duration in zip(result.events, (0.1, 0.1)):
+            self.assertAlmostEqual(event.duration, duration)
+
+    def test_all_notes_off_transfers_held_notes_to_sustain(self):
+        midi = mido.MidiFile(ticks_per_beat=500)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('control_change', control=64, value=127),
+            mido.Message('note_on', note=72, time=0),
+            mido.Message('control_change', control=123, value=0, time=100),
+            mido.Message('control_change', control=64, value=0, time=200),
+            mido.Message('note_on', note=74, time=100),
+            mido.Message('note_off', note=74, time=100),
+        ))
+        path = self.save(midi)
+
+        result = preprocess_midi(path, MidiPreprocessOptions(short_note_strategy='keep'))
+
+        self.assertEqual([event.pitch for event in result.events], [72, 74])
+        for event, start, duration in zip(result.events, (0.0, 0.4), (0.3, 0.1)):
+            self.assertAlmostEqual(event.start, start)
+            self.assertAlmostEqual(event.duration, duration)
+
+    def test_channel_mode_controls_apply_across_tracks_within_one_channel(self):
+        midi = mido.MidiFile(type=1, ticks_per_beat=500)
+        control = midi.add_track()
+        melody = midi.add_track()
+        control.extend((
+            mido.Message('control_change', channel=0, control=120, value=0, time=100),
+        ))
+        melody.extend((
+            mido.Message('note_on', channel=0, note=72, time=0),
+            mido.Message('note_on', channel=1, note=74, time=0),
+            mido.Message('note_off', channel=1, note=74, time=400),
+        ))
+        path = self.save(midi)
+
+        channel_zero = preprocess_midi(
+            path,
+            MidiPreprocessOptions(mode='manual', track=1, channel=0,
+                                  short_note_strategy='keep'),
+        )
+        channel_one = preprocess_midi(
+            path,
+            MidiPreprocessOptions(mode='manual', track=1, channel=1,
+                                  short_note_strategy='keep'),
+        )
+
+        self.assertEqual([(event.pitch, event.duration) for event in channel_zero.events],
+                         [(72, 0.1)])
+        self.assertEqual([(event.pitch, event.duration) for event in channel_one.events],
+                         [(74, 0.4)])
+
     def test_chord_selection_uses_velocity_and_keeps_alternatives(self):
         midi = mido.MidiFile(ticks_per_beat=1000)
         track = midi.add_track()
@@ -623,7 +740,7 @@ class MidiPreprocessTests(unittest.TestCase):
         path.write_bytes(b'MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60')
         self.assertEqual(sha256_file(path), sha256_file(path))
         self.assertEqual(len(sha256_file(path)), 64)
-        self.assertEqual(MIDI_PREPROCESS_VERSION, '6')
+        self.assertEqual(MIDI_PREPROCESS_VERSION, '7')
 
 
 if __name__ == '__main__':
