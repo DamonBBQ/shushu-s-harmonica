@@ -1186,6 +1186,8 @@ class MainWindow(QMainWindow):
                        f'{selected.track_name or "未命名"} / {selected.instrument}')
         low_bpm, high_bpm = analysis.bpm_range
         bpm = f'{low_bpm:g} BPM' if low_bpm == high_bpm else f'{low_bpm:g}–{high_bpm:g} BPM'
+        if analysis.is_smpte:
+            bpm += '（仅元数据）'
         time_signatures = ' / '.join(dict.fromkeys(
             f'{numerator}/{denominator}'
             for _tick, numerator, denominator, _clocks, _thirty_seconds in analysis.time_signatures
@@ -1194,7 +1196,8 @@ class MainWindow(QMainWindow):
         summary.setText(
             f'当前声部：{current} · 总音符 {analysis.total_note_count} · '
             f'最大复调 {analysis.max_polyphony} · 时长 {analysis.length:.2f}s · '
-            f'{bpm}（tempo 事件 {len(analysis.tempo_changes)}） · 拍号 {time_signatures} · 调号 {keys}\n'
+            f'{analysis.time_division_label} · {bpm}（tempo 事件 {len(analysis.tempo_changes)}） · '
+            f'拍号 {time_signatures} · 调号 {keys}\n'
             f'{self._midi_timing_summary(analysis.events)}'
         )
 

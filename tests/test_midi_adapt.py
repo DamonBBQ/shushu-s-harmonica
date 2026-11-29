@@ -94,6 +94,33 @@ class MidiAdaptTests(unittest.TestCase):
         merged.tracks = [mido.merge_tracks(exported.tracks)]
         self.assertLessEqual(merged.length, mido.MidiFile(source).length)
 
+    def test_export_preserves_smpte_division_and_repairs_in_frame_ticks(self):
+        midi = mido.MidiFile(type=0, ticks_per_beat=480)
+        track = midi.add_track()
+        track.extend((
+            mido.MetaMessage('set_tempo', tempo=1_000_000, time=0),
+            mido.Message('note_on', note=72, velocity=90, time=0),
+            mido.Message('note_off', note=72, time=10),
+        ))
+        source = self.save(midi, 'smpte.mid')
+        payload = bytearray(source.read_bytes())
+        payload[12:14] = b'\xe7\x28'
+        source.write_bytes(payload)
+        destination = self.directory / 'smpte-export.mid'
+
+        result = export_harmonica_midi(source, destination)
+
+        self.assertEqual(result.exported_notes, 1)
+        self.assertEqual(destination.read_bytes()[12:14], b'\xe7\x28')
+        exported = mido.MidiFile(destination)
+        self.assertEqual(exported.ticks_per_beat, -6360)
+        notes = [message for message in exported.tracks[0]
+                 if message.type in ('note_on', 'note_off')]
+        self.assertEqual([message.time for message in notes], [0, 80])
+        round_trip = preprocess_midi(destination)
+        self.assertTrue(round_trip.is_smpte)
+        self.assertAlmostEqual(round_trip.events[0].duration, 0.08)
+
     def test_manual_octave_shift_and_source_hash_check(self):
         source = self.save(self.make_midi((72, 74)))
         analysis = preprocess_midi(source, options=MidiPreprocessOptions(mode='auto'))

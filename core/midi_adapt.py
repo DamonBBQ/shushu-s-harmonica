@@ -12,6 +12,7 @@ import mido
 from .mapping import OCTAVE_SHIFTS, RANGE_HIGH, RANGE_LOW, OctaveFit, fit_octave
 from .midi_preprocess import (
     _MAX_MIDI_BYTES,
+    _smpte_parameters,
     MidiAnalysisResult,
     MidiNoteEvent,
     MidiPreprocessOptions,
@@ -180,6 +181,10 @@ def _seconds_to_tick(
 ) -> int:
     if seconds <= 0:
         return 0
+    smpte = _smpte_parameters(ticks_per_beat)
+    if smpte is not None:
+        frame_rate, ticks_per_frame = smpte
+        return max(1, round(seconds * frame_rate * ticks_per_frame))
     current_tick = 0
     current_time = 0.0
     tempo = 500_000

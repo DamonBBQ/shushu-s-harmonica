@@ -26,6 +26,13 @@ class MidiPreprocessTests(unittest.TestCase):
         midi.save(path)
         return path
 
+    def save_with_division(self, midi, frame_rate_code, ticks_per_frame, name='smpte.mid'):
+        path = self.save(midi, name)
+        payload = bytearray(path.read_bytes())
+        payload[12:14] = bytes((frame_rate_code & 0xFF, ticks_per_frame))
+        path.write_bytes(payload)
+        return path
+
     @staticmethod
     def absolute_events(track, events):
         tick = 0
@@ -161,6 +168,72 @@ class MidiPreprocessTests(unittest.TestCase):
 
         self.assertAlmostEqual(result.events[0].duration, 0.5)
 
+    def test_smpte_frame_rates_use_absolute_time_and_ignore_tempo(self):
+        cases = (
+            (-24, 40, 960, 1.0),
+            (-25, 40, 1000, 1.0),
+            (-29, 40, 2997, 2.4999975),
+            (-30, 40, 1200, 1.0),
+        )
+        for frame_rate_code, ticks_per_frame, duration_ticks, expected in cases:
+            with self.subTest(frame_rate_code=frame_rate_code):
+                midi = mido.MidiFile(type=0, ticks_per_beat=480)
+                track = midi.add_track()
+                track.extend((
+                    mido.MetaMessage('set_tempo', tempo=1_000_000, time=0),
+                    mido.Message('note_on', note=72, time=0),
+                    mido.Message('note_off', note=72, time=duration_ticks),
+                ))
+                path = self.save_with_division(midi, frame_rate_code, ticks_per_frame)
+
+                result = preprocess_midi(path)
+
+                encoded = ((frame_rate_code & 0xFF) << 8) | ticks_per_frame
+                self.assertEqual(result.ticks_per_beat, encoded - 65536)
+                self.assertTrue(result.is_smpte)
+                self.assertAlmostEqual(result.events[0].duration, expected, places=9)
+                self.assertAlmostEqual(result.length, expected, places=9)
+                self.assertEqual(result.events[0].end_tick, duration_ticks)
+                self.assertIn('SMPTE', result.time_division_label)
+                if frame_rate_code == -29:
+                    self.assertIn('29.97', result.time_division_label)
+
+    def test_invalid_smpte_and_zero_divisions_are_rejected(self):
+        for frame_rate_code, ticks_per_frame in ((-32, 40), (-24, 0), (0, 0)):
+            with self.subTest(frame_rate_code=frame_rate_code, ticks_per_frame=ticks_per_frame):
+                midi = mido.MidiFile(type=0, ticks_per_beat=480)
+                track = midi.add_track()
+                track.extend((
+                    mido.Message('note_on', note=72, time=0),
+                    mido.Message('note_off', note=72, time=100),
+                ))
+                path = self.save_with_division(midi, frame_rate_code, ticks_per_frame)
+
+                with self.assertRaisesRegex(ValueError, 'SMPTE|时间基准'):
+                    preprocess_midi(path)
+
+    def test_smpte_analysis_survives_cache_round_trip(self):
+        midi = mido.MidiFile(type=0, ticks_per_beat=480)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('note_on', note=72, time=0),
+            mido.Message('note_off', note=72, time=1000),
+            mido.Message('note_on', note=74, time=0),
+            mido.Message('note_off', note=74, time=1000),
+        ))
+        path = self.save_with_division(midi, -25, 40)
+        cache_dir = self.directory / 'cache'
+
+        first = preprocess_midi(path, cache_dir=cache_dir)
+        cached = preprocess_midi(path, cache_dir=cache_dir)
+
+        self.assertFalse(first.cache_hit)
+        self.assertTrue(cached.cache_hit)
+        self.assertEqual(cached.events, first.events)
+        self.assertEqual(cached.length, first.length)
+        self.assertTrue(cached.is_smpte)
+        self.assertEqual(cached.time_division_label, first.time_division_label)
+
     def test_short_notes_are_repaired_only_when_space_remains(self):
         midi = mido.MidiFile(ticks_per_beat=1000)
         track = midi.add_track()
@@ -238,10 +311,10 @@ class MidiPreprocessTests(unittest.TestCase):
         self.assertNotEqual(changed.source_sha256, first.source_sha256)
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 3)
 
-        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '6'):
+        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '7'):
             upgraded = preprocess_midi(path, cache_dir=cache_dir)
         self.assertFalse(upgraded.cache_hit)
-        self.assertEqual(upgraded.algorithm_version, '6')
+        self.assertEqual(upgraded.algorithm_version, '7')
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 4)
 
     def test_parse_uses_the_same_snapshot_as_its_content_hash(self):
@@ -518,6 +591,26 @@ class MidiPreprocessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '缺少 MIDI 数据块'):
             load_midi(rmi_path)
 
+    def test_rmi_container_preserves_smpte_division(self):
+        midi = mido.MidiFile(type=0, ticks_per_beat=480)
+        track = midi.add_track()
+        track.extend((
+            mido.Message('note_on', note=76, time=0),
+            mido.Message('note_off', note=76, time=1000),
+        ))
+        source = self.save_with_division(midi, -25, 40)
+        midi_data = source.read_bytes()
+        padding = b'\0' if len(midi_data) & 1 else b''
+        body = b'RMIDdata' + len(midi_data).to_bytes(4, 'little') + midi_data + padding
+        rmi_path = self.directory / 'smpte.rmi'
+        rmi_path.write_bytes(b'RIFF' + len(body).to_bytes(4, 'little') + body)
+
+        result = preprocess_midi(rmi_path)
+
+        self.assertTrue(result.is_smpte)
+        self.assertAlmostEqual(result.events[0].duration, 1.0)
+        self.assertEqual(result.events[0].end_tick, 1000)
+
     def test_oversized_midi_is_rejected_before_parsing(self):
         path = self.directory / 'large.mid'
         path.write_bytes(b'MThd' + b'0' * 20)
@@ -530,7 +623,7 @@ class MidiPreprocessTests(unittest.TestCase):
         path.write_bytes(b'MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60')
         self.assertEqual(sha256_file(path), sha256_file(path))
         self.assertEqual(len(sha256_file(path)), 64)
-        self.assertEqual(MIDI_PREPROCESS_VERSION, '5')
+        self.assertEqual(MIDI_PREPROCESS_VERSION, '6')
 
 
 if __name__ == '__main__':

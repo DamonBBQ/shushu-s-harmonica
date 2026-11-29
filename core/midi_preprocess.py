@@ -15,9 +15,15 @@ from typing import Any, Mapping
 
 import mido
 
-MIDI_PREPROCESS_VERSION = '5'
+MIDI_PREPROCESS_VERSION = '6'
 MIDI_SUFFIXES = ('.mid', '.midi', '.mdi', '.rmi')
 _MAX_MIDI_BYTES = 64 * 1024 * 1024
+_SMPTE_FRAME_RATES = {
+    -24: 24.0,
+    -25: 25.0,
+    -29: 30000.0 / 1001.0,
+    -30: 30.0,
+}
 _CHORD_WINDOW = 0.03
 _SHORT_NOTE_THRESHOLD = 0.072
 _SHORT_NOTE_TARGET = 0.080
@@ -170,6 +176,18 @@ class MidiAnalysisResult:
         values = [60_000_000 / tempo for _, tempo in self.tempo_changes] or [120.0]
         return round(min(values), 2), round(max(values), 2)
 
+    @property
+    def is_smpte(self) -> bool:
+        return self.ticks_per_beat < 0
+
+    @property
+    def time_division_label(self) -> str:
+        if not self.is_smpte:
+            return f'PPQ {self.ticks_per_beat} ticks/beat'
+        fps, ticks_per_frame = _smpte_parameters(self.ticks_per_beat)
+        frame_rate = '29.97' if self.ticks_per_beat >> 8 & 0xFF == 0xE3 else f'{fps:g}'
+        return f'SMPTE {frame_rate} fps · {ticks_per_frame} ticks/frame'
+
 
 @dataclass
 class _RawNote:
@@ -228,8 +246,7 @@ def preprocess_midi(
     midi = mido.MidiFile(file=io.BytesIO(_midi_payload(snapshot)))
     if midi.type == 2:
         raise ValueError('不支持 type 2（异步多轨）MIDI 文件')
-    if midi.ticks_per_beat <= 0:
-        raise ValueError('不支持使用 SMPTE 时间基准的 MIDI 文件')
+    _smpte_parameters(midi.ticks_per_beat)
 
     streams, tempo_events, track_end = _parse_streams(midi)
     all_ticks = [track_end]
@@ -446,11 +463,25 @@ def _parse_streams(midi: mido.MidiFile) -> tuple[list[_Stream], list[tuple[int, 
     return list(streams.values()), tempo_events, track_end
 
 
+def _smpte_parameters(division: int) -> tuple[float, int] | None:
+    if type(division) is not int or division == 0 or not -32768 <= division <= 32767:
+        raise ValueError('MIDI 时间基准无效：division 为 0 或超出 16 位范围')
+    if division > 0:
+        return None
+    encoded = division & 0xFFFF
+    frame_rate_code = (encoded >> 8) - 256
+    ticks_per_frame = encoded & 0xFF
+    if frame_rate_code not in _SMPTE_FRAME_RATES or ticks_per_frame == 0:
+        raise ValueError('不支持的 SMPTE 时间基准：帧率或每帧 tick 数无效')
+    return _SMPTE_FRAME_RATES[frame_rate_code], ticks_per_frame
+
+
 def _build_time_map(
     ticks: list[int],
     tempo_events: list[tuple[int, int, int, int]],
     ticks_per_beat: int,
 ) -> dict[int, float]:
+    smpte = _smpte_parameters(ticks_per_beat)
     ordered_ticks = sorted(set(ticks) | {event[0] for event in tempo_events})
     times: dict[int, float] = {}
     current_tick = 0
@@ -458,7 +489,12 @@ def _build_time_map(
     tempo = 500_000
     tempo_index = 0
     for tick in ordered_ticks:
-        current_time += mido.tick2second(tick - current_tick, ticks_per_beat, tempo)
+        delta = tick - current_tick
+        if smpte is None:
+            current_time += mido.tick2second(delta, ticks_per_beat, tempo)
+        else:
+            frame_rate, ticks_per_frame = smpte
+            current_time += delta / (frame_rate * ticks_per_frame)
         current_tick = tick
         while tempo_index < len(tempo_events) and tempo_events[tempo_index][0] <= tick:
             tempo = tempo_events[tempo_index][3]
@@ -812,7 +848,8 @@ def _read_cache(
                        or item.start < event.start - _CHORD_WINDOW - 1e-9
                        for item in event.alternatives):
                     return None
-        ticks_per_beat = _positive_int(payload.get('ticks_per_beat', 480))
+        ticks_per_beat = payload.get('ticks_per_beat', 480)
+        _smpte_parameters(ticks_per_beat)
         tempo_changes = _tempo_changes(payload.get('tempo_changes', ()))
         time_signatures = _time_signatures(payload.get('time_signatures', ()))
         key_signatures = _key_signatures(payload.get('key_signatures', ()))
