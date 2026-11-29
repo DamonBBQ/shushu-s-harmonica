@@ -56,6 +56,34 @@ class ScoreTests(unittest.TestCase):
         )
         self.assertEqual(score.length, 1.25)
 
+    def test_bundled_score_keeps_verified_6_8_verse_rhythm(self):
+        root = Path(__file__).resolve().parents[1]
+        score = load_score(root / 'scores' / '同桌的你.txt')
+        actual = {
+            round(event.start * 96 / 60, 3): (
+                event.pitch, round(event.duration * 96 / 60, 3),
+            )
+            for event in score.events
+        }
+        expected = {
+            9.0: (69, 3.0),
+            15.0: (69, 1.5),
+            16.5: (67, 1.5),
+            21.0: (62, 3.0),
+            27.0: (69, 1.5),
+            28.5: (61, 1.5),
+            33.0: (69, 3.0),
+            39.0: (69, 1.5),
+            40.5: (67, 1.5),
+            45.0: (62, 3.0),
+        }
+        for beat, note in expected.items():
+            with self.subTest(beat=beat):
+                self.assertEqual(actual[beat], note)
+        self.assertEqual(len(score.events), 247)
+        notes, _, dropped = build_play_notes(score.events, speed=1.0)
+        self.assertEqual((len(notes), dropped), (247, 0))
+
     def test_invalid_txt_reports_line_and_token(self):
         cases = (
             ('BPM=120\n1 9 2', r'第 2 行.*9'),
