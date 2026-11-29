@@ -1,6 +1,6 @@
 # shushu-s-harmonica
 
-三角洲行动 PC 口琴自动演奏器 · `v1.4.1`
+三角洲行动 PC 口琴自动演奏器 · `v1.5.0`
 
 ## 主窗口
 
@@ -10,7 +10,7 @@
 
 ![迷你浮窗，显示展开的选曲列表、播放控制和透明度滑块](docs/mini-window.png)
 
-截图采自 macOS 的「仅测试」模式。
+截图采自 Windows 的「仅测试」模式。
 
 ## 安装方法
 
@@ -56,7 +56,7 @@ Windows 打包版点击「检查更新」时，会优先检查 GitHub Release �
 ## 详细文档
 
 - [演奏与操作](docs/PLAYBACK.md) · 播放、热键、置顶浮窗与排查。
-- [曲库管理](docs/LIBRARY.md) · 导入、在线更新、备份和曲谱版本。
+- [曲库管理](docs/LIBRARY.md) · 新增、删除、Git/本地来源筛选、在线更新和曲谱版本。
 - [曲谱与演奏规则](docs/SCORE_FORMAT.md) · TXT、MIDI、键位、移调和时序。
 - [开发与打包](docs/DEVELOPMENT.md) · 项目结构、Windows 打包和测试。
 - [设计文档](docs/DESIGN.md) · 程序架构、输入保护和调度实现。

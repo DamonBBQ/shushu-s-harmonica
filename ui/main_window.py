@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -77,6 +78,7 @@ else:
 
 _ACTIVE_STATES = ('countdown', 'playing', 'paused', 'waiting_game')
 _SCORE_SUFFIXES = SCORE_SUFFIXES
+_SCORE_SOURCE_ROLE = Qt.UserRole + 1
 _SONG_PREFERENCES_KEY = 'playback/songPreferences'
 _DEFAULT_SPEED_PERCENT = 100
 _DEFAULT_TRANSPOSE = 0
@@ -152,6 +154,7 @@ class MainWindow(QMainWindow):
         self._pending_mini_score: Path | None = None
         self._settings = QSettings('DamonBBQ', 'shushu-s-harmonica')
         self._managed_scores: set[str] = set()
+        self._empty_library_text = '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
 
         self._build_ui()
         self._build_mini_window()
@@ -212,27 +215,66 @@ class MainWindow(QMainWindow):
         library = QGroupBox('曲库')
         library.setObjectName('libraryCard')
         left = QVBoxLayout(library)
-        left.setSpacing(10)
+        left.setSpacing(8)
         self.list_scores = QListWidget()
         self.list_scores.setObjectName('scoreList')
         self.list_scores.setAlternatingRowColors(True)
+        self.list_scores.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_scores.customContextMenuRequested.connect(self._show_library_menu)
         self.list_scores.currentItemChanged.connect(self._on_score_selected)
         self.list_scores.itemDoubleClicked.connect(lambda *_: self._start_play())
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        self.btn_add = QPushButton('添加曲谱…')
+        self._delete_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self.list_scores)
+        self._delete_shortcut.setAutoRepeat(False)
+        self._delete_shortcut.activated.connect(self._delete_selected_score)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        self.btn_add = QPushButton('新增歌曲…')
         self.btn_add.setObjectName('importButton')
+        self.btn_add.setToolTip('导入 TXT、MID、MIDI、MDI 或 RMI；同名文件不会覆盖')
         self.btn_add.clicked.connect(self._add_score)
+        self.btn_delete = QPushButton('删除')
+        self.btn_delete.setObjectName('deleteButton')
+        self.btn_delete.setToolTip('删除当前选中的曲目；Git 内置曲目下次更新时可能重新下载')
+        self.btn_delete.clicked.connect(self._delete_selected_score)
         self.btn_refresh = QPushButton('刷新')
+        self.btn_refresh.setObjectName('refreshButton')
+        self.btn_refresh.setToolTip('重新扫描 scores 目录，不访问网络')
         self.btn_refresh.clicked.connect(lambda: self._refresh_scores())
         self.btn_update = QPushButton('检查更新')
         self.btn_update.setObjectName('updateButton')
         self.btn_update.setToolTip('优先更新完整程序与功能；没有新程序版本时更新内置曲谱，本地曲目保留')
         self.btn_update.clicked.connect(self._check_for_updates)
-        row.addWidget(self.btn_add, 1)
-        row.addWidget(self.btn_refresh)
-        row.addWidget(self.btn_update)
-        left.addLayout(row)
+        actions.addWidget(self.btn_add, 1)
+        actions.addWidget(self.btn_delete)
+        actions.addWidget(self.btn_refresh)
+        actions.addWidget(self.btn_update)
+        left.addLayout(actions)
+
+        filters = QHBoxLayout()
+        filters.setSpacing(6)
+        self.edit_score_search = QLineEdit()
+        self.edit_score_search.setObjectName('scoreSearch')
+        self.edit_score_search.setPlaceholderText('搜索歌曲或文件名')
+        self.edit_score_search.setClearButtonEnabled(True)
+        self.edit_score_search.setToolTip('按歌曲名或文件名搜索；不区分大小写')
+        self.edit_score_search.textChanged.connect(lambda _: self._refresh_scores())
+        self.combo_score_source = QComboBox()
+        self.combo_score_source.setObjectName('scoreSourceFilter')
+        self.combo_score_source.setMinimumWidth(104)
+        self.combo_score_source.setToolTip('按曲目来源筛选')
+        self.combo_score_source.addItem('全部来源', 'all')
+        self.combo_score_source.addItem('Git 内置', 'git')
+        self.combo_score_source.addItem('本地曲目', 'local')
+        self.combo_score_source.currentIndexChanged.connect(lambda _: self._refresh_scores())
+        filters.addWidget(self.edit_score_search, 1)
+        filters.addWidget(self.combo_score_source)
+        left.addLayout(filters)
+
+        self.lbl_library_summary = QLabel('')
+        self.lbl_library_summary.setObjectName('librarySummary')
+        self.lbl_library_summary.setWordWrap(True)
+        left.addWidget(self.lbl_library_summary)
         self.lbl_update = QLabel('')
         self.lbl_update.setObjectName('hint')
         self.lbl_update.setWordWrap(True)
@@ -489,6 +531,13 @@ class MainWindow(QMainWindow):
             self.raise_()
             self.activateWindow()
 
+    def _score_source(self, path: Path) -> str:
+        return 'git' if path.name in self._managed_scores else 'local'
+
+    @staticmethod
+    def _source_name(source: str) -> str:
+        return 'Git 内置' if source == 'git' else '本地'
+
     def _refresh_scores(self, selected: Path | None = None):
         selected = selected or self._selected_path()
         try:
@@ -496,25 +545,50 @@ class MainWindow(QMainWindow):
         except UpdateError as exc:
             self._managed_scores = set()
             self._append_log(f'读取 Git 曲目清单失败，播放偏好按本地曲目处理：{exc}')
+        try:
+            files = sorted(
+                (path for path in SCORES_DIR.iterdir()
+                 if path.suffix.lower() in _SCORE_SUFFIXES and path.is_file()),
+                key=lambda path: path.name.lower()) if SCORES_DIR.is_dir() else []
+        except OSError as exc:
+            self._append_log(f'读取曲库失败：{exc}')
+            files = []
+
+        query = self.edit_score_search.text().strip().casefold()
+        source_filter = self.combo_score_source.currentData()
+        visible_files = [
+            path for path in files
+            if (source_filter == 'all' or self._score_source(path) == source_filter)
+            and (not query or query in path.stem.casefold() or query in path.name.casefold())
+        ]
+        git_count = sum(self._score_source(path) == 'git' for path in files)
+        local_count = len(files) - git_count
+        if len(visible_files) == len(files):
+            self.lbl_library_summary.setText(f'共 {len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
+        else:
+            self.lbl_library_summary.setText(
+                f'显示 {len(visible_files)}/{len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
+        self._empty_library_text = (
+            '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
+            if not files else '当前筛选没有匹配曲目，请调整搜索或来源筛选'
+        )
+
+        stems = Counter(path.stem.casefold() for path in files)
         with QSignalBlocker(self.list_scores):
             self.list_scores.clear()
-            try:
-                files = sorted(
-                    (path for path in SCORES_DIR.iterdir()
-                     if path.suffix.lower() in _SCORE_SUFFIXES and path.is_file()),
-                    key=lambda path: path.name.lower()) if SCORES_DIR.is_dir() else []
-            except OSError as exc:
-                self._append_log(f'读取曲库失败：{exc}')
-                files = []
             selected_row = 0
-            for path in files:
+            for path in visible_files:
                 if path == selected:
                     selected_row = self.list_scores.count()
-                item = QListWidgetItem(path.stem)
+                source = self._score_source(path)
+                badge = 'Git' if source == 'git' else '本地'
+                title = path.name if stems[path.stem.casefold()] > 1 else path.stem
+                item = QListWidgetItem(f'[{badge}] {title}')
                 item.setData(Qt.UserRole, str(path))
-                item.setToolTip(str(path))
+                item.setData(_SCORE_SOURCE_ROLE, source)
+                item.setToolTip(f'{self._source_name(source)}曲目\n{path}')
                 self.list_scores.addItem(item)
-            if files:
+            if visible_files:
                 self.list_scores.setCurrentRow(selected_row)
         self._sync_mini_library()
         self._restore_song_preferences()
@@ -709,7 +783,11 @@ class MainWindow(QMainWindow):
         paths = [Path(self.list_scores.item(row).data(Qt.UserRole))
                  for row in range(self.list_scores.count())]
         stems = Counter(path.stem.casefold() for path in paths)
-        titles = [path.name if stems[path.stem.casefold()] > 1 else path.stem for path in paths]
+        titles = []
+        for path in paths:
+            badge = 'Git' if self._score_source(path) == 'git' else '本地'
+            title = path.name if stems[path.stem.casefold()] > 1 else path.stem
+            titles.append(f'[{badge}] {title}')
         self._mini.set_library(titles, self.list_scores.currentRow())
 
     def _select_mini_score(self, row: int):
@@ -757,7 +835,7 @@ class MainWindow(QMainWindow):
             return
         path = self._selected_path()
         if path is None:
-            self.lbl_info.setText('曲库为空，可添加或拖入 MIDI 和简谱 TXT')
+            self.lbl_info.setText(self._empty_library_text)
             return
         try:
             stat = path.stat()
@@ -1343,13 +1421,72 @@ class MainWindow(QMainWindow):
             f'跳过 {result.dropped_notes} 个超范围音符。原始文件未修改。',
         )
 
+    def _show_library_menu(self, position):
+        menu = QMenu(self)
+        add_action = menu.addAction('新增歌曲…')
+        delete_action = menu.addAction('删除曲目…')
+        delete_action.setEnabled(self.btn_delete.isEnabled())
+        menu.addSeparator()
+        refresh_action = menu.addAction('刷新曲库')
+        chosen = menu.exec(self.list_scores.viewport().mapToGlobal(position))
+        if chosen == add_action:
+            self._add_score()
+        elif chosen == delete_action:
+            self._delete_selected_score()
+        elif chosen == refresh_action:
+            self._refresh_scores()
+
+    def _delete_selected_score(self):
+        if (self._closing or self._updating or self._midi_exporting or self._score_loading
+                or self._state in _ACTIVE_STATES or self._pending_mini_score is not None
+                or (self._player and self._player.active)):
+            return
+        path = self._selected_path()
+        if path is None:
+            return
+        item = self.list_scores.currentItem()
+        source = item.data(_SCORE_SOURCE_ROLE) if item is not None else self._score_source(path)
+        if source == 'git':
+            warning = '这是 Git 内置曲目。删除后下次检查更新时可能会重新下载。'
+        else:
+            warning = '这是本地曲目。删除后不会从网络恢复。'
+        answer = QMessageBox.question(
+            self,
+            '删除曲目',
+            f'确定删除《{path.stem}》吗？\n\n{warning}\n此操作无法撤销。\n\n文件：\n{path}',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            if path.parent.resolve() != SCORES_DIR.resolve() or not path.is_file():
+                raise OSError('文件已不存在或不在曲库目录中')
+            path.unlink()
+        except OSError as exc:
+            self._append_log(f'删除曲目失败：{path.name}：{exc}')
+            QMessageBox.warning(self, '删除失败', f'无法删除曲目：\n{path}\n\n{exc}')
+            return
+
+        for key in list(self._score_cache):
+            if key[0] == path:
+                del self._score_cache[key]
+        self._source_hashes.pop(path, None)
+        if self._pending_mini_score == path:
+            self._pending_mini_score = None
+        self._plan = None
+        self._refresh_scores()
+        self.lbl_update.setText(f'已删除{self._source_name(source)}曲目：{path.name}')
+        self._append_log(f'已删除{self._source_name(source)}曲目：{path.name}')
+
     def _add_score(self):
         paths, _ = QFileDialog.getOpenFileNames(
-            self, '选择曲谱', '', '曲谱文件 (*.mid *.midi *.mdi *.rmi *.txt)')
+            self, '新增歌曲', '', '歌曲文件 (*.mid *.midi *.mdi *.rmi *.txt)')
         self._import_scores([Path(path) for path in paths])
 
     def _import_scores(self, paths: list[Path]):
-        if not paths or self._closing or self._updating or self._state in _ACTIVE_STATES:
+        if (not paths or self._closing or self._updating or self._midi_exporting
+                or self._state in _ACTIVE_STATES or (self._player and self._player.active)):
             return
         try:
             SCORES_DIR.mkdir(parents=True, exist_ok=True)
@@ -1391,6 +1528,9 @@ class MainWindow(QMainWindow):
                         pass
                 self._append_log(f'添加曲谱失败：{exc}')
         if selected is not None:
+            with QSignalBlocker(self.combo_score_source), QSignalBlocker(self.edit_score_search):
+                self.combo_score_source.setCurrentIndex(0)
+                self.edit_score_search.clear()
             self._refresh_scores(selected)
         self._queue_midi_preprocess(midi_paths)
 
@@ -1438,13 +1578,17 @@ class MainWindow(QMainWindow):
             self._update_info()
 
     def dragEnterEvent(self, event):
-        if not self._closing and not self._updating and self._state not in _ACTIVE_STATES:
+        if (not self._closing and not self._updating and not self._midi_exporting
+                and self._state not in _ACTIVE_STATES
+                and not (self._player and self._player.active)):
             if any(url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in _SCORE_SUFFIXES
                    for url in event.mimeData().urls()):
                 event.acceptProposedAction()
 
     def dropEvent(self, event):
-        if not self._closing and not self._updating and self._state not in _ACTIVE_STATES:
+        if (not self._closing and not self._updating and not self._midi_exporting
+                and self._state not in _ACTIVE_STATES
+                and not (self._player and self._player.active)):
             self._import_scores([Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()])
             event.acceptProposedAction()
 
@@ -1554,11 +1698,13 @@ class MainWindow(QMainWindow):
         self.btn_play.setEnabled(configurable and self._plan is not None and bool(self._plan[1]))
         self.btn_stop.setEnabled(active and not self._closing)
         self.btn_pause.setEnabled(not self._closing and self._state in ('playing', 'waiting_game', 'paused'))
-        for widget in (self.list_scores, self.btn_add, self.btn_refresh, self.btn_update,
+        for widget in (self.list_scores, self.btn_add, self.btn_delete, self.btn_refresh, self.btn_update,
+                       self.edit_score_search, self.combo_score_source,
                        self.slider_speed, self.chk_auto_fit, self.chk_loop,
                        self.chk_foreground, self.edit_process):
             widget.setEnabled(configurable)
         selected_path = self._selected_path()
+        self.btn_delete.setEnabled(configurable and selected_path is not None and not self._score_loading)
         self.spin_transpose.setEnabled(configurable and not (
             selected_path is not None and is_midi_path(selected_path)
         ))

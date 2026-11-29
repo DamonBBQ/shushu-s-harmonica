@@ -179,6 +179,134 @@ class MiniWindowTest(unittest.TestCase):
         window._refresh_scores()
         self.assertEqual(window.slider_speed.value(), 80)
 
+    def test_library_displays_and_filters_git_and_local_sources(self):
+        window = self.window
+        manifest = self.scores_dir / '.git-scores.json'
+        manifest.write_text(json.dumps({'version': 1, 'scores': ['a.txt', 'b.txt']}), encoding='utf-8')
+        window._refresh_scores()
+
+        self.assertEqual(window.btn_add.text(), '新增歌曲…')
+        self.assertEqual(window.list_scores.count(), 3)
+        self.assertEqual(
+            [window.list_scores.item(row).text() for row in range(3)],
+            ['[Git] a', '[Git] b', '[本地] c'],
+        )
+        self.assertEqual(
+            [window.list_scores.item(row).data(main_window._SCORE_SOURCE_ROLE) for row in range(3)],
+            ['git', 'git', 'local'],
+        )
+        self.assertIn('Git 内置 2', window.lbl_library_summary.text())
+        self.assertIn('本地 1', window.lbl_library_summary.text())
+        mini_library = window._mini.findChild(QListWidget, 'miniScoreList')
+        self.assertEqual(mini_library.item(2).text(), '[本地] c')
+
+        window.combo_score_source.setCurrentIndex(2)
+        self.assertEqual(window.list_scores.count(), 1)
+        self.assertEqual(window._selected_path(), self.scores_dir / 'c.txt')
+        window.edit_score_search.setText('c')
+        self.assertEqual(window.list_scores.count(), 1)
+        window.edit_score_search.setText('不存在')
+        self.assertEqual(window.list_scores.count(), 0)
+        self.assertFalse(window.btn_delete.isEnabled())
+        self.assertIn('当前筛选没有匹配曲目', window.lbl_info.text())
+
+        window.edit_score_search.clear()
+        window.combo_score_source.setCurrentIndex(0)
+        self.assertEqual(window.list_scores.count(), 3)
+
+    def test_delete_local_score_requires_confirmation_and_clears_cached_state(self):
+        window = self.window
+        window.list_scores.setCurrentRow(2)
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+        path = self.scores_dir / 'c.txt'
+        cache_key = (path, '0' * 64, 'txt', '')
+        window._score_cache[cache_key] = (window._plan[0], None)
+        window._source_hashes[path] = ((path.stat().st_size, path.stat().st_mtime_ns), '0' * 64)
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No):
+            window.btn_delete.click()
+        self.assertTrue(path.exists())
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+            window.btn_delete.click()
+
+        self.assertFalse(path.exists())
+        self.assertEqual(window.list_scores.count(), 2)
+        self.assertEqual(window._mini.findChild(QListWidget, 'miniScoreList').count(), 2)
+        self.assertNotIn(cache_key, window._score_cache)
+        self.assertNotIn(path, window._source_hashes)
+        self.assertIn('已删除本地曲目', window.lbl_update.text())
+        self.assertIn('已删除本地曲目', window.txt_log.toPlainText())
+
+    def test_delete_git_score_warns_that_update_can_restore_it(self):
+        window = self.window
+        manifest = self.scores_dir / '.git-scores.json'
+        manifest.write_text(json.dumps({'version': 1, 'scores': ['a.txt']}), encoding='utf-8')
+        window._refresh_scores()
+        window.list_scores.setCurrentRow(0)
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes) as question:
+            window.btn_delete.click()
+
+        self.assertFalse((self.scores_dir / 'a.txt').exists())
+        self.assertIn('Git 内置曲目', question.call_args.args[2])
+        self.assertIn('重新下载', question.call_args.args[2])
+
+    def test_delete_failure_keeps_score_and_reports_error(self):
+        window = self.window
+        window.list_scores.setCurrentRow(2)
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+        path = self.scores_dir / 'c.txt'
+
+        with (patch.object(Path, 'unlink', side_effect=PermissionError('locked')),
+              patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes),
+              patch.object(QMessageBox, 'warning') as warning):
+            window.btn_delete.click()
+
+        self.assertTrue(path.exists())
+        self.assertEqual(window.list_scores.count(), 3)
+        warning.assert_called_once()
+        self.assertIn('locked', warning.call_args.args[2])
+
+    def test_library_management_controls_follow_playback_state(self):
+        window = self.window
+        window.list_scores.setCurrentRow(0)
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+        window._state = 'playing'
+        window._update_controls()
+        self.assertFalse(window.btn_delete.isEnabled())
+        self.assertFalse(window.btn_add.isEnabled())
+        self.assertFalse(window.edit_score_search.isEnabled())
+        self.assertFalse(window.combo_score_source.isEnabled())
+
+        window._state = 'idle'
+        window._update_controls()
+        self.assertTrue(window.btn_delete.isEnabled())
+        self.assertTrue(window.btn_add.isEnabled())
+        self.assertTrue(window.edit_score_search.isEnabled())
+        self.assertTrue(window.combo_score_source.isEnabled())
+
+    def test_import_resets_filters_and_selects_new_local_song(self):
+        window = self.window
+        manifest = self.scores_dir / '.git-scores.json'
+        manifest.write_text(json.dumps({'version': 1, 'scores': ['a.txt']}), encoding='utf-8')
+        window._refresh_scores()
+        window.combo_score_source.setCurrentIndex(1)
+        window.edit_score_search.setText('a')
+        incoming = self.scores_dir / 'incoming'
+        incoming.mkdir()
+        source = incoming / 'new-song.txt'
+        source.write_text('TITLE=新歌\nBPM=60\n1-- 2', encoding='utf-8')
+
+        window._import_scores([source])
+
+        self.assertEqual(window.combo_score_source.currentData(), 'all')
+        self.assertEqual(window.edit_score_search.text(), '')
+        self.assertEqual(window._selected_path(), self.scores_dir / source.name)
+        self.assertEqual(window.list_scores.currentItem().text(), '[本地] new-song')
+        self.assertEqual((self.scores_dir / source.name).read_bytes(), source.read_bytes())
+
     def test_midi_import_preprocesses_copy_without_touching_source_or_scores_cache(self):
         incoming = self.scores_dir / 'incoming'
         incoming.mkdir()
