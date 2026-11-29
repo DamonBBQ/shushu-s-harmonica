@@ -334,6 +334,94 @@ class MiniWindowTest(unittest.TestCase):
         dialog.deleteLater()
         self.app.processEvents()
 
+    def test_midi_playback_uses_only_global_octave_fit(self):
+        path = self.scores_dir / 'low-melody.mid'
+        self.write_midi(path, variation=-36)
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+
+        self.assertFalse(self.window.spin_transpose.isEnabled())
+        self.window.spin_transpose.setValue(7)
+        self.assertEqual(self.window._plan[2], 12)
+        self.assertEqual(len(self.window._plan[1]), 8)
+        self.assertTrue(self.window.btn_midi_adapt.isEnabled())
+        self.window.chk_auto_fit.setChecked(False)
+        self.assertEqual(self.window._plan[2], 0)
+        self.assertEqual(self.window._plan[1], [])
+        self.window.chk_auto_fit.setChecked(True)
+        self.assertEqual(self.window._plan[2], 12)
+
+    def test_midi_adapt_dialog_shows_analysis_and_octave_preview(self):
+        path = self.scores_dir / 'adapt-preview.mid'
+        self.write_midi(path, variation=-36)
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+
+        with patch.object(main_window.QDialog, 'exec', return_value=0):
+            self.window._open_midi_adapt()
+        dialog = self.window.findChild(main_window.QDialog, 'midiAdaptDialog')
+        self.assertIsNotNone(dialog)
+        table = dialog.findChild(main_window.QTableWidget, 'midiAdaptCandidateTable')
+        self.assertEqual(table.rowCount(), 2)
+        self.assertEqual(table.columnCount(), 9)
+        self.assertEqual(table.horizontalHeaderItem(5).text(), '起音')
+        preview = dialog.findChild(main_window.QLabel, 'midiAdaptPreview')
+        self.assertIn('自动选择 +12', preview.text())
+        octave = dialog.findChild(main_window.QComboBox, 'midiOctaveShift')
+        export_button = dialog.findChild(QPushButton, 'midiExport')
+        octave.setCurrentIndex(1)
+        self.assertIn('手动选择 +0', preview.text())
+        self.assertFalse(export_button.isEnabled())
+        octave.setCurrentIndex(3)
+        self.assertIn('手动选择 +12', preview.text())
+        self.assertTrue(export_button.isEnabled())
+        dialog.close()
+        dialog.deleteLater()
+        self.app.processEvents()
+
+    def test_midi_adapt_dialog_exports_monophonic_file_without_touching_source(self):
+        path = self.scores_dir / 'adapt-export.mid'
+        self.write_midi(path, variation=-36)
+        original = path.read_bytes()
+        destination = self.scores_dir.parent / 'adapted.mid'
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+
+        with (patch.object(main_window.QDialog, 'exec', return_value=0),
+              patch.object(main_window.QFileDialog, 'getSaveFileName', return_value=(str(destination), '')),
+              patch.object(main_window.QMessageBox, 'information')):
+            self.window._open_midi_adapt()
+            dialog = self.window.findChild(main_window.QDialog, 'midiAdaptDialog')
+            dialog.findChild(QPushButton, 'midiExport').click()
+            self.wait_for(lambda: destination.exists() and not self.window._midi_exporting)
+            self.assertIn('MIDI 导出完成', self.window.txt_log.toPlainText())
+            preview = dialog.findChild(main_window.QLabel, 'midiAdaptPreview')
+            self.assertNotIn('正在后台导出', preview.text())
+            self.assertTrue(dialog.findChild(QPushButton, 'midiExport').isEnabled())
+            dialog.close()
+            dialog.deleteLater()
+            self.app.processEvents()
+
+        self.assertEqual(path.read_bytes(), original)
+        exported = mido.MidiFile(destination)
+        self.assertEqual(exported.type, 0)
+        self.assertEqual(len(exported.tracks), 1)
+        pitches = [message.note for message in exported.tracks[0]
+                   if message.type == 'note_on' and message.velocity > 0]
+        self.assertEqual(pitches, [48, 50, 52, 55, 57, 55, 52, 50])
+
     def test_local_shortcut_defers_to_registered_global_shortcut(self):
         window = self.window
         with patch.object(window._hotkeys, 'is_registered', return_value=True):

@@ -238,10 +238,10 @@ class MidiPreprocessTests(unittest.TestCase):
         self.assertNotEqual(changed.source_sha256, first.source_sha256)
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 3)
 
-        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '4'):
+        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '6'):
             upgraded = preprocess_midi(path, cache_dir=cache_dir)
         self.assertFalse(upgraded.cache_hit)
-        self.assertEqual(upgraded.algorithm_version, '4')
+        self.assertEqual(upgraded.algorithm_version, '6')
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 4)
 
     def test_parse_uses_the_same_snapshot_as_its_content_hash(self):
@@ -530,7 +530,7 @@ class MidiPreprocessTests(unittest.TestCase):
         path.write_bytes(b'MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60')
         self.assertEqual(sha256_file(path), sha256_file(path))
         self.assertEqual(len(sha256_file(path)), 64)
-        self.assertEqual(MIDI_PREPROCESS_VERSION, '3')
+        self.assertEqual(MIDI_PREPROCESS_VERSION, '5')
 
 
 if __name__ == '__main__':

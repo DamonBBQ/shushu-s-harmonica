@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 import mido
 
-MIDI_PREPROCESS_VERSION = '3'
+MIDI_PREPROCESS_VERSION = '5'
 MIDI_SUFFIXES = ('.mid', '.midi', '.mdi', '.rmi')
 _MAX_MIDI_BYTES = 64 * 1024 * 1024
 _CHORD_WINDOW = 0.03
@@ -79,6 +79,7 @@ class MidiStreamCandidate:
     max_polyphony: int
     density: float
     score: float
+    onset_count: int = 0
 
     @property
     def instrument(self) -> str:
@@ -147,6 +148,27 @@ class MidiAnalysisResult:
     irreparable_short_notes: int = 0
     fallback_used: bool = False
     cache_hit: bool = False
+    ticks_per_beat: int = 480
+    tempo_changes: tuple[tuple[int, int], ...] = ()
+    time_signatures: tuple[tuple[int, int, int, int, int], ...] = ()
+    key_signatures: tuple[tuple[int, str], ...] = ()
+    track_end_tick: int = 0
+    total_note_count: int = 0
+    max_polyphony: int = 0
+
+    @property
+    def initial_bpm(self) -> float:
+        initial = 120.0
+        for tick, tempo in self.tempo_changes:
+            if tick != 0:
+                break
+            initial = round(60_000_000 / tempo, 2)
+        return initial
+
+    @property
+    def bpm_range(self) -> tuple[float, float]:
+        values = [60_000_000 / tempo for _, tempo in self.tempo_changes] or [120.0]
+        return round(min(values), 2), round(max(values), 2)
 
 
 @dataclass
@@ -273,6 +295,7 @@ def preprocess_midi(
         if options.short_note_strategy == 'repair':
             events, repaired, irreparable = _repair_short_notes(events)
     length = max(length, max((event.start + event.duration for event in events), default=0.0))
+    time_signatures, key_signatures = _midi_metadata(midi)
     result = MidiAnalysisResult(
         name=path.stem,
         events=tuple(events),
@@ -290,6 +313,13 @@ def preprocess_midi(
         repaired_short_notes=repaired,
         irreparable_short_notes=irreparable,
         fallback_used=fallback_used,
+        ticks_per_beat=midi.ticks_per_beat,
+        tempo_changes=tuple((tick, tempo) for tick, _track, _index, tempo in tempo_events),
+        time_signatures=time_signatures,
+        key_signatures=key_signatures,
+        track_end_tick=track_end,
+        total_note_count=sum(candidate.note_count for candidate in candidates),
+        max_polyphony=max((candidate.max_polyphony for candidate in candidates), default=0),
     )
     if cache_path is not None:
         _write_cache(cache_path, result)
@@ -317,6 +347,27 @@ def _midi_payload(snapshot: bytes) -> bytes:
             return snapshot[start:end]
         offset = end + (chunk_size & 1)
     raise ValueError('RIFF/RMID 容器缺少 MIDI 数据块')
+
+
+def _midi_metadata(midi: mido.MidiFile) -> tuple[
+        tuple[tuple[int, int, int, int, int], ...], tuple[tuple[int, str], ...]]:
+    time_signatures = []
+    key_signatures = []
+    for track in midi.tracks:
+        tick = 0
+        for message in track:
+            tick += message.time
+            if message.type == 'time_signature':
+                time_signatures.append((
+                    tick, message.numerator, message.denominator,
+                    message.clocks_per_click, message.notated_32nd_notes_per_beat,
+                ))
+            elif message.type == 'key_signature':
+                key_signatures.append((tick, str(message.key)))
+    return (
+        tuple(sorted(time_signatures, key=lambda item: item[0])),
+        tuple(sorted(key_signatures, key=lambda item: item[0])),
+    )
 
 
 def _parse_streams(midi: mido.MidiFile) -> tuple[list[_Stream], list[tuple[int, int, int, int]], int]:
@@ -479,7 +530,10 @@ def _score_candidate(stream: _Stream, length: float) -> MidiStreamCandidate:
     elif 24 <= stream.program <= 31:
         score += 1
     name = stream.track_name.casefold()
-    if any(token in name for token in ('melody', 'lead', 'vocal', '主旋律', '旋律', '人声')):
+    if any(token in name for token in (
+            'melody', 'lead', 'vocal', 'lyrics', 'guide', 'solo', 'flute', 'principal',
+            '主旋律', '旋律', '人声', '独奏', '长笛',
+    )):
         score += 4
     if any(token in name for token in ('bass', 'drum', 'percussion', 'pad', 'chord', '伴奏', '低音', '鼓')):
         score -= 8
@@ -498,6 +552,7 @@ def _score_candidate(stream: _Stream, length: float) -> MidiStreamCandidate:
         max_polyphony=max_polyphony,
         density=round(density, 3),
         score=round(max(0.0, min(100.0, score)), 2),
+        onset_count=len(set(starts)),
     )
 
 
@@ -668,6 +723,13 @@ def _write_cache(path: Path, result: MidiAnalysisResult):
             'repaired_short_notes': result.repaired_short_notes,
             'irreparable_short_notes': result.irreparable_short_notes,
             'fallback_used': result.fallback_used,
+            'ticks_per_beat': result.ticks_per_beat,
+            'tempo_changes': result.tempo_changes,
+            'time_signatures': result.time_signatures,
+            'key_signatures': result.key_signatures,
+            'track_end_tick': result.track_end_tick,
+            'total_note_count': result.total_note_count,
+            'max_polyphony': result.max_polyphony,
             'events': [_event_payload(event) for event in result.events],
         }
         descriptor, temporary = tempfile.mkstemp(prefix='.midi-', suffix='.tmp', dir=path.parent)
@@ -750,6 +812,13 @@ def _read_cache(
                        or item.start < event.start - _CHORD_WINDOW - 1e-9
                        for item in event.alternatives):
                     return None
+        ticks_per_beat = _positive_int(payload.get('ticks_per_beat', 480))
+        tempo_changes = _tempo_changes(payload.get('tempo_changes', ()))
+        time_signatures = _time_signatures(payload.get('time_signatures', ()))
+        key_signatures = _key_signatures(payload.get('key_signatures', ()))
+        track_end_tick = _nonnegative_int(payload.get('track_end_tick', 0))
+        total_note_count = _nonnegative_int(payload.get('total_note_count', 0))
+        max_polyphony = _nonnegative_int(payload.get('max_polyphony', 0))
         return MidiAnalysisResult(
             name=name,
             events=events,
@@ -768,6 +837,13 @@ def _read_cache(
             irreparable_short_notes=_nonnegative_int(payload['irreparable_short_notes']),
             fallback_used=bool(payload.get('fallback_used')),
             cache_hit=True,
+            ticks_per_beat=ticks_per_beat,
+            tempo_changes=tempo_changes,
+            time_signatures=time_signatures,
+            key_signatures=key_signatures,
+            track_end_tick=track_end_tick,
+            total_note_count=total_note_count,
+            max_polyphony=max_polyphony,
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
@@ -800,6 +876,7 @@ def _candidate_from_payload(payload: Mapping[str, Any]) -> MidiStreamCandidate:
     channel = _nonnegative_int(payload['channel'])
     program = _nonnegative_int(payload['program'])
     note_count = _nonnegative_int(payload['note_count'])
+    onset_count = _positive_int(payload['onset_count'])
     pitch_low = _nonnegative_int(payload['pitch_low'])
     pitch_high = _nonnegative_int(payload['pitch_high'])
     max_polyphony = _nonnegative_int(payload['max_polyphony'])
@@ -808,15 +885,15 @@ def _candidate_from_payload(payload: Mapping[str, Any]) -> MidiStreamCandidate:
     density = _finite_number(payload['density'])
     score = _finite_number(payload['score'])
     if (channel > 15 or channel == 9 or program > 127 or pitch_low > 127
-            or pitch_high > 127 or note_count == 0 or pitch_low > pitch_high
-            or not pitch_low <= median_pitch <= pitch_high or density < 0):
+            or pitch_high > 127 or note_count == 0 or not 1 <= onset_count <= note_count
+            or pitch_low > pitch_high or not pitch_low <= median_pitch <= pitch_high or density < 0):
         raise ValueError('invalid cached MIDI candidate')
     if not 0 <= monophony_ratio <= 1 or not 0 <= score <= 100:
         raise ValueError('invalid cached MIDI candidate')
     return MidiStreamCandidate(
         track, channel, str(payload.get('track_name', '')), program, note_count,
         pitch_low, pitch_high, median_pitch, monophony_ratio, max(1, max_polyphony),
-        density, score,
+        density, score, onset_count,
     )
 
 
@@ -830,3 +907,60 @@ def _nonnegative_int(value: Any) -> int:
     if type(value) is not int or value < 0:
         raise ValueError('invalid cached integer')
     return value
+
+
+def _positive_int(value: Any) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError('invalid cached positive integer')
+    return value
+
+
+def _tempo_changes(value: Any) -> tuple[tuple[int, int], ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError('invalid cached tempo changes')
+    result = []
+    previous_tick = -1
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError('invalid cached tempo change')
+        tick = _nonnegative_int(item[0])
+        tempo = _positive_int(item[1])
+        if tick < previous_tick:
+            raise ValueError('unsorted cached tempo changes')
+        previous_tick = tick
+        result.append((tick, tempo))
+    return tuple(result)
+
+
+def _time_signatures(value: Any) -> tuple[tuple[int, int, int, int, int], ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError('invalid cached time signatures')
+    result = []
+    previous_tick = -1
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 5:
+            raise ValueError('invalid cached time signature')
+        tick = _nonnegative_int(item[0])
+        numbers = tuple(_positive_int(number) for number in item[1:])
+        if tick < previous_tick:
+            raise ValueError('unsorted cached time signatures')
+        previous_tick = tick
+        result.append((tick, *numbers))
+    return tuple(result)
+
+
+def _key_signatures(value: Any) -> tuple[tuple[int, str], ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError('invalid cached key signatures')
+    result = []
+    previous_tick = -1
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError('invalid cached key signature')
+        tick = _nonnegative_int(item[0])
+        key = item[1]
+        if tick < previous_tick or not isinstance(key, str) or not key:
+            raise ValueError('invalid cached key signature')
+        previous_tick = tick
+        result.append((tick, key))
+    return tuple(result)

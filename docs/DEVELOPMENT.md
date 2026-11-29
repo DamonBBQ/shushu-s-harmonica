@@ -9,7 +9,9 @@
 ├── main.py                  # 程序入口
 ├── core/
 │   ├── score.py             # MIDI / TXT 解析与单音化
-│   ├── mapping.py           # 音高映射、移调与八度折返
+│   ├── midi_preprocess.py   # MIDI 声部识别、元数据与缓存
+│   ├── midi_adapt.py        # 整体八度适配与单音 MIDI 导出
+│   ├── mapping.py           # 音高映射、移调与整体八度适配
 │   ├── engine.py            # 演奏线程、时序和状态机
 │   ├── input_backend.py     # Win32 输入、前台进程检测和测试后端
 │   ├── hotkeys.py           # 全局热键
@@ -53,6 +55,6 @@ dist\HarmonicaPlayer-<版本>-windows-x64.zip.sha256
 python -m unittest discover -s tests -v
 ```
 
-测试覆盖曲谱解析、倍速可演奏性、失焦暂停、急停、曲末休止、循环间隔、热键注册、浮窗选曲、透明度同步、每首歌偏好、在线曲库更新，以及 Release 版本检查、整包校验、安全解压、本地曲谱保留和更新界面流程。
+测试覆盖曲谱解析、倍速可演奏性、MIDI 整体八度适配、单音 MIDI 导出、失焦暂停、急停、曲末休止、循环间隔、热键注册、浮窗选曲、透明度同步、每首歌偏好、在线曲库更新，以及 Release 版本检查、整包校验、安全解压、本地曲谱保留和更新界面流程。
 
 扫描码识别、热键响应、无边框窗口中的浮窗焦点及不同进程名的匹配仍待 Windows 游戏实机验证。 [测试策略与记录](DESIGN.md#14-测试策略与记录)

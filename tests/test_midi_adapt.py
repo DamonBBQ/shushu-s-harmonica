@@ -1,0 +1,134 @@
+import hashlib
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import mido
+
+from core.mapping import PlayNote, build_play_notes, fit_octave, to_action
+from core.midi_adapt import export_harmonica_midi
+from core.midi_preprocess import MidiPreprocessOptions, preprocess_midi
+from core.score import ScoreEvent
+
+
+class MidiAdaptTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def make_midi(self, pitches=(36, 38), ticks_per_beat=480):
+        midi = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat)
+        tempo = midi.add_track()
+        tempo.extend((
+            mido.MetaMessage('set_tempo', tempo=500_000, time=0),
+            mido.MetaMessage('time_signature', numerator=4, denominator=4, time=0),
+            mido.MetaMessage('key_signature', key='C', time=0),
+            mido.MetaMessage('end_of_track', time=0),
+        ))
+        melody = midi.add_track()
+        melody.append(mido.MetaMessage('track_name', name='Melody', time=0))
+        for index, pitch in enumerate(pitches):
+            melody.append(mido.Message('note_on', note=pitch, velocity=90, time=0 if index == 0 else 240))
+            melody.append(mido.Message('note_off', note=pitch, velocity=0, time=480))
+        melody.append(mido.MetaMessage('end_of_track', time=240))
+        return midi
+
+    def save(self, midi, name='source.mid'):
+        path = self.directory / name
+        midi.save(path)
+        return path
+
+    def test_octave_fit_preserves_pitch_classes_and_uses_one_shift(self):
+        fit = fit_octave((36, 43, 48, 52, 55, 60, 64, 67, 72))
+        self.assertEqual(fit.shift, 12)
+        self.assertEqual(fit.playable, fit.total)
+        self.assertEqual((fit.source_low, fit.source_high), (36, 72))
+        self.assertEqual((fit.target_low, fit.target_high), (48, 84))
+
+    def test_playback_octave_only_does_not_fold_individual_notes(self):
+        events = [ScoreEvent(36, 0.0, 0.5), ScoreEvent(43, 0.5, 0.5)]
+        notes, applied, dropped = build_play_notes(events, octave_only=True)
+        self.assertEqual((applied, dropped), (12, 0))
+        self.assertEqual(notes, [
+            PlayNote(0.0, 0.5, *to_action(48)),
+            PlayNote(0.5, 0.5, *to_action(55)),
+        ])
+
+    def test_playback_drops_out_of_range_notes_after_global_fit(self):
+        events = [ScoreEvent(30, 0.0, 0.5), ScoreEvent(40, 0.5, 0.5), ScoreEvent(90, 1.0, 0.5)]
+        notes, applied, dropped = build_play_notes(events, octave_only=True)
+        self.assertEqual(applied, 24)
+        self.assertEqual(dropped, 1)
+        self.assertEqual(notes, [
+            PlayNote(0.0, 0.5, *to_action(54)),
+            PlayNote(0.5, 0.5, *to_action(64)),
+        ])
+
+    def test_export_is_single_track_monophonic_and_keeps_rhythm_metadata(self):
+        source = self.save(self.make_midi())
+        original = source.read_bytes()
+        destination = self.directory / 'melody_only.mid'
+
+        result = export_harmonica_midi(source, destination)
+
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(result.octave_shift, 12)
+        self.assertEqual((result.exported_notes, result.dropped_notes), (2, 0))
+        exported = mido.MidiFile(destination)
+        self.assertEqual(exported.type, 0)
+        self.assertEqual(len(exported.tracks), 1)
+        track = exported.tracks[0]
+        notes = [message for message in track if message.type in ('note_on', 'note_off')]
+        self.assertEqual([(message.type, message.note) for message in notes], [
+            ('note_on', 48), ('note_off', 48), ('note_on', 50), ('note_off', 50),
+        ])
+        self.assertEqual([message.channel for message in notes], [0, 0, 0, 0])
+        self.assertEqual([message.time for message in notes], [0, 480, 240, 480])
+        self.assertTrue(any(message.type == 'set_tempo' and message.tempo == 500_000 for message in track))
+        self.assertTrue(any(message.type == 'time_signature' and message.numerator == 4 for message in track))
+        self.assertTrue(any(message.type == 'key_signature' and message.key == 'C' for message in track))
+        self.assertEqual(track[-1].type, 'end_of_track')
+        self.assertEqual(track[-1].time, 240)
+        merged = mido.MidiFile(type=0, ticks_per_beat=exported.ticks_per_beat)
+        merged.tracks = [mido.merge_tracks(exported.tracks)]
+        self.assertLessEqual(merged.length, mido.MidiFile(source).length)
+
+    def test_manual_octave_shift_and_source_hash_check(self):
+        source = self.save(self.make_midi((72, 74)))
+        analysis = preprocess_midi(source, options=MidiPreprocessOptions(mode='auto'))
+        destination = self.directory / 'manual.mid'
+
+        result = export_harmonica_midi(
+            source, destination, analysis=analysis, octave_shift=-24,
+        )
+
+        self.assertEqual(result.octave_shift, -24)
+        exported = mido.MidiFile(destination)
+        pitches = [message.note for message in exported.tracks[0]
+                   if message.type == 'note_on' and message.velocity > 0]
+        self.assertEqual(pitches, [48, 50])
+        source.write_bytes(source.read_bytes() + b'changed')
+        with self.assertRaisesRegex(ValueError, '文件已变化'):
+            export_harmonica_midi(source, self.directory / 'stale.mid', analysis=analysis)
+
+    def test_export_refuses_to_replace_source_or_existing_file(self):
+        source = self.save(self.make_midi())
+        original = source.read_bytes()
+        with self.assertRaisesRegex(ValueError, '不能覆盖原始'):
+            export_harmonica_midi(source, source, overwrite=True)
+        destination = self.directory / 'exists.mid'
+        destination.write_bytes(b'keep')
+        with self.assertRaises(FileExistsError):
+            export_harmonica_midi(source, destination)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(destination.read_bytes(), b'keep')
+
+    def test_export_reports_source_digest(self):
+        source = self.save(self.make_midi())
+        result = export_harmonica_midi(source, self.directory / 'digest.mid')
+        self.assertEqual(result.source_sha256, hashlib.sha256(source.read_bytes()).hexdigest())
+
+
+if __name__ == '__main__':
+    unittest.main()
