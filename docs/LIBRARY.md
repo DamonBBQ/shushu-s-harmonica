@@ -21,15 +21,7 @@ MIDI 复制到曲库后会在后台自动预处理：拆分候选声部、选择
 
 源码运行模式只更新曲谱，不会覆盖源码目录。旧版 v1.0 需先手动安装一次 v1.1.0 或更高版本，才能使用完整程序自动更新。 [Windows 打包步骤](DEVELOPMENT.md#打包为-exe) · [更新器的校验和回滚](DESIGN.md#64-联网曲库更新)
 
-## 社区版本监控
-
-主窗口「检查记录」上方提供「立即检查」和「检查记录」。启动约 30 秒后执行首次检查，正常检查周期为 6 小时；演奏、暂停、曲库更新或程序更新期间会延后到空闲时执行。网络失败或 GitHub 限流时退避至少 15 分钟，并尊重更长的 `Retry-After`。
-
-监控只请求白名单仓库的最新 Release 或首个 commit 元数据，使用 ETag/304 减少重复传输。结果保存在系统 AppData 的 `reference-monitor/state.json` 和 `reference-monitor/history.jsonl`；历史超过 512 KiB 时轮转为 `history.jsonl.1`。记录包含首次发现、版本变化、无变化、错误和检查时间。
-
-该功能不下载第三方源码或曲库，不自动合并分支，不执行远端脚本，也不会安装其他项目的 Release。需要采纳改进时，仍由维护者核对许可、代码和测试后手动完成。
-
-### 调研过的社区项目
+## 调研过的社区项目
 
 - [口琴工坊](https://github.com/2776525655/delta-force-harmonica-tool)：Python/Tkinter，分析了 MIDI 轨道、RMI、SMPTE 与速度映射；采用自定义限制许可，未复制其代码。
 - [DeltaHarmonicaPlayer](https://github.com/hcst06/DeltaHarmonicaPlayer)：C#/WinForms、MIT，参考其轨道与通道联合评分、短和弦窗口和发布包 SHA-256 校验思路。

@@ -11,16 +11,11 @@ import mido
 
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QDialog, QListWidget, QMessageBox, QPlainTextEdit, QPushButton, QSlider
+from PySide6.QtWidgets import QApplication, QListWidget, QMessageBox, QPushButton, QSlider
 
 from core.engine import PlaybackOptions
 from core.input_backend import DryRunBackend
 from core.midi_preprocess import MidiPreprocessOptions
-from core.reference_monitor import (
-    REFERENCE_CHECK_INTERVAL_SECONDS,
-    ReferenceCheckReport,
-    ReferenceCheckResult,
-)
 from core.updater import RemoteScore, UpdateCheck, UpdateError, git_blob_sha
 from ui import main_window
 
@@ -513,95 +508,6 @@ class MiniWindowTest(unittest.TestCase):
         self.assertTrue(self.window.btn_update.isEnabled())
         self.assertEqual(self.window.lbl_update.text(), '更新失败')
         warning.assert_called_once()
-
-    def test_reference_check_records_changes_and_schedules_six_hours(self):
-        result = ReferenceCheckResult(
-            'application', 'DamonBBQ/shushu-s-harmonica', '本项目', 'changed',
-            'v1.3.0', 'v1.2.1', '2026-11-29T00:00:00+00:00',
-            url='https://github.com/DamonBBQ/shushu-s-harmonica',
-        )
-        report = ReferenceCheckReport('2026-11-29T00:00:00+00:00', 'manual', (result,))
-        with patch.object(self.window._reference_monitor, 'check', return_value=report) as check:
-            self.window.btn_reference_check.click()
-            self.wait_for(lambda: not self.window._reference_active)
-
-        check.assert_called_once()
-        self.assertTrue(self.window._reference_history_path.is_file())
-        self.assertTrue(self.window._reference_state_path.is_file())
-        self.assertIn('参考项目有更新', self.window.txt_log.toPlainText())
-        next_due = int(self.window._settings.value('referenceMonitor/nextDueAt'))
-        self.assertAlmostEqual(
-            next_due - time.time(), REFERENCE_CHECK_INTERVAL_SECONDS, delta=2,
-        )
-        self.assertIn('下次检查', self.window.lbl_reference.text())
-
-    def test_reference_timer_waits_for_idle_then_runs(self):
-        window = self.window
-        window._reference_timer.stop()
-        window._arm_reference_timer(initial=True)
-        self.assertEqual(window._reference_timer.interval(), 30_000)
-        window._on_state('playing')
-        window._reference_timer_fired()
-        self.assertEqual(window._reference_timer.interval(), 60_000)
-        self.assertIn('等待空闲', window.lbl_reference.text())
-
-        result = ReferenceCheckResult(
-            'application', 'DamonBBQ/shushu-s-harmonica', '本项目', 'unchanged',
-            'v1.3.0', 'v1.3.0', '2026-11-29T00:00:00+00:00',
-            url='https://github.com/DamonBBQ/shushu-s-harmonica',
-        )
-        report = ReferenceCheckReport('2026-11-29T00:00:00+00:00', 'scheduled', (result,))
-        window._on_state('idle')
-        with patch.object(window._reference_monitor, 'check', return_value=report) as check:
-            window._reference_timer_fired()
-            self.wait_for(lambda: not window._reference_active)
-        check.assert_called_once()
-        self.assertEqual(check.call_args.kwargs['trigger'], 'scheduled')
-
-    def test_close_stops_playback_first_and_bounds_reference_wait(self):
-        window = self.window
-        order = []
-        player = Mock(active=False)
-        player.stop.side_effect = lambda **_: order.append('stop') or True
-        worker = Mock()
-        worker.is_alive.return_value = True
-
-        def join(**kwargs):
-            order.append('join')
-            time.sleep(kwargs['timeout'])
-
-        worker.join.side_effect = join
-        window._player = player
-        window._reference_worker = worker
-
-        with patch.object(main_window, '_REFERENCE_CLOSE_TIMEOUT', 0.12):
-            window.close()
-            self.wait_for(lambda: not window.isVisible())
-
-        self.assertLess(order.index('stop'), order.index('join'))
-        self.assertGreater(worker.join.call_count, 0)
-        self.assertLessEqual(
-            sum(call.kwargs['timeout'] for call in worker.join.call_args_list),
-            0.121,
-        )
-
-    def test_reference_history_dialog_shows_saved_records(self):
-        result = ReferenceCheckResult(
-            'application', 'DamonBBQ/shushu-s-harmonica', '本项目', 'unchanged',
-            'v1.3.0', 'v1.3.0', '2026-11-29T00:00:00+00:00',
-            url='https://github.com/DamonBBQ/shushu-s-harmonica',
-        )
-        report = ReferenceCheckReport('2026-11-29T00:00:00+00:00', 'manual', (result,))
-        with patch.object(self.window._reference_monitor, 'check', return_value=report):
-            self.window.btn_reference_check.click()
-            self.wait_for(lambda: not self.window._reference_active)
-        with patch.object(QDialog, 'exec', return_value=0):
-            self.window.btn_reference_history.click()
-        dialog = self.window.findChild(QDialog, 'referenceHistoryDialog')
-        self.assertIsNotNone(dialog)
-        text = dialog.findChild(QPlainTextEdit, 'referenceHistoryText').toPlainText()
-        self.assertIn('本项目', text)
-        self.assertIn('v1.3.0', text)
 
     @staticmethod
     def without_countdown(**options):

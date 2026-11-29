@@ -7,7 +7,6 @@ import sys
 import threading
 import time
 from collections import Counter, OrderedDict
-from math import isfinite
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QSettings, QSignalBlocker, QStandardPaths, Qt, QTimer, Signal
@@ -57,18 +56,6 @@ from core.input_backend import (
     is_process_elevated,
 )
 from core.mapping import build_play_notes, describe_action
-from core.reference_monitor import (
-    REFERENCE_CHECK_INTERVAL_SECONDS,
-    REFERENCE_RETRY_SECONDS,
-    ReferenceCheckReport,
-    ReferenceMonitor,
-    ReferenceSnapshot,
-    append_reference_history,
-    load_reference_snapshots,
-    read_reference_history,
-    retry_delay_for_report,
-    save_reference_snapshots,
-)
 from core.midi_preprocess import (
     MIDI_PREPROCESS_VERSION,
     MidiPreprocessOptions,
@@ -89,9 +76,6 @@ else:
 _ACTIVE_STATES = ('countdown', 'playing', 'paused', 'waiting_game')
 _SCORE_SUFFIXES = SCORE_SUFFIXES
 _SONG_PREFERENCES_KEY = 'playback/songPreferences'
-_REFERENCE_LAST_ATTEMPT_KEY = 'referenceMonitor/lastAttemptAt'
-_REFERENCE_NEXT_DUE_KEY = 'referenceMonitor/nextDueAt'
-_REFERENCE_CLOSE_TIMEOUT = 0.5
 _DEFAULT_SPEED_PERCENT = 100
 _DEFAULT_TRANSPOSE = 0
 
@@ -119,7 +103,6 @@ class _Bridge(QObject):
     update_checked = Signal(object)
     update_installed = Signal(object)
     update_failed = Signal(str)
-    reference_checked = Signal(object, object)
 
 
 class MainWindow(QMainWindow):
@@ -145,7 +128,6 @@ class MainWindow(QMainWindow):
         self._bridge.update_checked.connect(self._on_update_checked)
         self._bridge.update_installed.connect(self._on_update_installed)
         self._bridge.update_failed.connect(self._on_update_failed)
-        self._bridge.reference_checked.connect(self._on_reference_checked)
 
         self._player: Player | None = None
         self._player_lock = threading.Lock()
@@ -165,24 +147,6 @@ class MainWindow(QMainWindow):
         self._pending_mini_score: Path | None = None
         self._settings = QSettings('DamonBBQ', 'shushu-s-harmonica')
         self._managed_scores: set[str] = set()
-        app_data = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
-        self._reference_dir = app_data / 'reference-monitor'
-        self._reference_state_path = self._reference_dir / 'state.json'
-        self._reference_history_path = self._reference_dir / 'history.jsonl'
-        self._reference_monitor = ReferenceMonitor()
-        self._reference_snapshots = load_reference_snapshots(self._reference_state_path)
-        self._reference_worker: threading.Thread | None = None
-        self._reference_active = False
-        self._reference_retry_pending = False
-        self._reference_stop_event = threading.Event()
-        self._reference_close_deadline: float | None = None
-        self._reference_last_attempt_at = self._settings_float(_REFERENCE_LAST_ATTEMPT_KEY, 0.0)
-        self._reference_next_due_at = self._settings_float(_REFERENCE_NEXT_DUE_KEY, 0.0)
-        if self._reference_next_due_at <= 0 and self._reference_last_attempt_at > 0:
-            self._reference_next_due_at = self._reference_last_attempt_at + REFERENCE_CHECK_INTERVAL_SECONDS
-        self._reference_timer = QTimer(self)
-        self._reference_timer.setSingleShot(True)
-        self._reference_timer.timeout.connect(self._reference_timer_fired)
 
         self._build_ui()
         self._build_mini_window()
@@ -206,7 +170,6 @@ class MainWindow(QMainWindow):
         self._fg_timer.timeout.connect(self._refresh_fg_label)
         self._fg_timer.start()
         self._refresh_fg_label()
-        self._arm_reference_timer(initial=True)
 
     def _build_ui(self):
         central = QWidget()
@@ -269,22 +232,6 @@ class MainWindow(QMainWindow):
         self.lbl_update.setObjectName('hint')
         self.lbl_update.setWordWrap(True)
         left.addWidget(self.lbl_update)
-        reference_row = QHBoxLayout()
-        reference_row.setSpacing(8)
-        self.lbl_reference = QLabel('参考项目定时检查：每 6 小时')
-        self.lbl_reference.setObjectName('hint')
-        self.lbl_reference.setWordWrap(True)
-        reference_row.addWidget(self.lbl_reference, 1)
-        self.btn_reference_check = QPushButton('立即检查')
-        self.btn_reference_check.setObjectName('referenceCheckButton')
-        self.btn_reference_check.setToolTip('立即检查白名单 GitHub 项目；只记录变更，不自动下载或执行代码')
-        self.btn_reference_check.clicked.connect(self._check_reference_now)
-        self.btn_reference_history = QPushButton('查看记录…')
-        self.btn_reference_history.setObjectName('referenceHistoryButton')
-        self.btn_reference_history.clicked.connect(self._show_reference_history)
-        reference_row.addWidget(self.btn_reference_check)
-        reference_row.addWidget(self.btn_reference_history)
-        left.addLayout(reference_row)
         left.addWidget(self.list_scores, 1)
         details = QFrame()
         details.setObjectName('trackSummary')
@@ -738,176 +685,6 @@ class MainWindow(QMainWindow):
         self._append_log(f'更新失败：{message}')
         self._update_controls()
         QMessageBox.warning(self, '更新失败', message)
-
-    def _settings_float(self, key: str, default: float) -> float:
-        try:
-            value = float(self._settings.value(key, default))
-        except (TypeError, ValueError):
-            return default
-        return value if isfinite(value) else default
-
-    def _reference_can_run(self) -> bool:
-        return (not self._closing and not self._updating
-                and self._state not in _ACTIVE_STATES
-                and not (self._player and self._player.active))
-
-    def _reference_busy(self) -> bool:
-        worker = self._reference_worker
-        return self._reference_active or (worker is not None and worker.is_alive())
-
-    def _arm_reference_timer(self, *, initial: bool = False, delay: float | None = None):
-        if self._closing:
-            return
-        if delay is None:
-            now = time.time()
-            if initial and self._reference_last_attempt_at <= 0:
-                delay = 30.0
-            elif self._reference_next_due_at > now:
-                delay = self._reference_next_due_at - now
-            else:
-                delay = 0.0
-        self._reference_timer.stop()
-        self._reference_timer.start(max(1000, int(delay * 1000)))
-        self._update_reference_status()
-
-    def _update_reference_status(self):
-        if self._reference_active:
-            text = '参考项目定时检查：正在检查白名单 GitHub 项目…'
-        elif self._reference_next_due_at > 0:
-            stamp = time.strftime('%m-%d %H:%M', time.localtime(self._reference_next_due_at))
-            action = '下次重试' if self._reference_retry_pending else '下次检查'
-            text = f'参考项目定时检查：每 6 小时 · {action} {stamp}'
-        else:
-            text = '参考项目定时检查：每 6 小时'
-        self.lbl_reference.setText(text)
-
-    def _reference_timer_fired(self):
-        if self._closing or self._reference_active:
-            return
-        if not self._reference_can_run():
-            self._reference_timer.stop()
-            self._reference_timer.start(60_000)
-            self.lbl_reference.setText('参考项目定时检查：等待空闲后检查…')
-            return
-        self._start_reference_check('scheduled')
-
-    def _check_reference_now(self):
-        if self._reference_busy():
-            return
-        if not self._reference_can_run():
-            self._append_log('请先停止演奏或更新，再检查参考项目')
-            return
-        self._start_reference_check('manual')
-
-    def _start_reference_check(self, trigger: str):
-        if self._reference_busy() or not self._reference_can_run():
-            return
-        self._reference_active = True
-        self._reference_stop_event.clear()
-        self._reference_last_attempt_at = time.time()
-        self._settings.setValue(_REFERENCE_LAST_ATTEMPT_KEY, int(self._reference_last_attempt_at))
-        self._reference_timer.stop()
-        self._update_reference_status()
-        self._update_reference_controls()
-        previous = dict(self._reference_snapshots)
-        self._reference_worker = threading.Thread(
-            target=self._run_reference_check,
-            args=(previous, trigger),
-            daemon=True,
-        )
-        self._reference_worker.start()
-
-    def _run_reference_check(self, previous: dict[str, ReferenceSnapshot], trigger: str):
-        report: ReferenceCheckReport | None = None
-        error: str | None = None
-        try:
-            report = self._reference_monitor.check(
-                previous,
-                trigger=trigger,
-                stop_event=self._reference_stop_event,
-            )
-            snapshots = dict(previous)
-            for result in report.results:
-                if result.status in ('initial', 'unchanged', 'changed') and result.identifier:
-                    snapshots[result.target_key] = ReferenceSnapshot(
-                        result.target_key,
-                        result.identifier,
-                        result.etag,
-                        result.checked_at,
-                    )
-            save_reference_snapshots(self._reference_state_path, snapshots)
-            append_reference_history(self._reference_history_path, report)
-        except Exception as exc:
-            error = str(exc)
-        if not self._closing:
-            self._bridge.reference_checked.emit(report, error)
-
-    def _on_reference_checked(self, report: ReferenceCheckReport | None, error: str | None):
-        if self._closing:
-            return
-        self._reference_active = False
-        self._reference_worker = None
-        self._reference_snapshots = load_reference_snapshots(self._reference_state_path)
-        if error is not None:
-            delay = REFERENCE_RETRY_SECONDS
-            self._reference_retry_pending = True
-            self._append_log(f'参考项目定时检查记录失败：{error}')
-        elif report is None:
-            delay = REFERENCE_RETRY_SECONDS
-            self._reference_retry_pending = True
-            self._append_log('参考项目定时检查没有返回结果')
-        else:
-            delay = retry_delay_for_report(report)
-            self._reference_retry_pending = delay < REFERENCE_CHECK_INTERVAL_SECONDS
-            if report.changed_count:
-                labels = '、'.join(
-                    result.label for result in report.results if result.status == 'changed'
-                )
-                self._append_log(f'参考项目有更新，已记录：{labels}（不会自动下载或执行）')
-            elif report.error_count:
-                self._append_log(f'参考项目定时检查完成：{report.error_count} 个来源检查失败，已记录')
-            else:
-                self._append_log('参考项目定时检查完成：白名单来源均无变更')
-        self._reference_next_due_at = time.time() + delay
-        self._settings.setValue(_REFERENCE_NEXT_DUE_KEY, int(self._reference_next_due_at))
-        self._arm_reference_timer(delay=delay)
-        self._update_reference_controls()
-
-    def _show_reference_history(self):
-        if self._closing:
-            return
-        dialog = QDialog(self)
-        dialog.setObjectName('referenceHistoryDialog')
-        dialog.setWindowTitle('参考项目定时检查记录')
-        dialog.resize(760, 480)
-        layout = QVBoxLayout(dialog)
-        hint = QLabel(
-            '每 6 小时检查白名单 GitHub 元数据；只记录变更，不自动下载、合并或执行第三方代码。'
-        )
-        hint.setObjectName('hint')
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        text = QPlainTextEdit()
-        text.setObjectName('referenceHistoryText')
-        text.setReadOnly(True)
-        lines = read_reference_history(self._reference_history_path)
-        text.setPlainText('\n'.join(lines) if lines else '暂无记录。自动检查完成后会写入这里。')
-        layout.addWidget(text, 1)
-        path_label = QLabel(str(self._reference_history_path))
-        path_label.setObjectName('hint')
-        path_label.setWordWrap(True)
-        layout.addWidget(path_label)
-        close_button = QPushButton('关闭')
-        close_button.setObjectName('referenceHistoryClose')
-        close_button.clicked.connect(dialog.accept)
-        layout.addWidget(close_button)
-        dialog.exec()
-
-    def _update_reference_controls(self):
-        self.btn_reference_check.setEnabled(
-            self._reference_can_run() and not self._reference_busy()
-        )
-        self.btn_reference_history.setEnabled(not self._closing)
 
     def _selected_path(self) -> Path | None:
         item = self.list_scores.currentItem()
@@ -1540,7 +1317,6 @@ class MainWindow(QMainWindow):
         self.btn_midi.setEnabled(configurable and self._current_midi_analysis() is not None)
         self.btn_mini.setEnabled(not self._closing and not self._updating)
         self.slider_mini_opacity.setEnabled(not self._closing)
-        self._update_reference_controls()
         self._update_mini()
 
     def _update_mini(self):
@@ -1610,11 +1386,6 @@ class MainWindow(QMainWindow):
         stamp = time.strftime('%H:%M:%S')
         self.txt_log.appendPlainText(f'[{stamp}] {message}')
 
-    def _close_wait_remaining(self) -> float:
-        if self._reference_close_deadline is None:
-            return 0.0
-        return max(0.0, self._reference_close_deadline - time.monotonic())
-
     def closeEvent(self, event):
         if self._updating:
             self._append_log('更新尚未结束，请稍候再关闭程序')
@@ -1622,24 +1393,13 @@ class MainWindow(QMainWindow):
             return
         if not self._closing:
             self._closing = True
-            self._reference_close_deadline = time.monotonic() + _REFERENCE_CLOSE_TIMEOUT
             self._update_controls()
-        self._reference_timer.stop()
-        self._reference_stop_event.set()
         if self._player and not self._player.stop(timeout=0):
-            if self._close_wait_remaining() > 0:
-                self.lbl_state.setText('正在停止演奏…')
-                self._update_mini()
-                event.ignore()
-                QTimer.singleShot(50, self.close)
-                return
-        worker = self._reference_worker
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=min(0.2, self._close_wait_remaining()))
-            if worker.is_alive() and self._close_wait_remaining() > 0:
-                event.ignore()
-                QTimer.singleShot(50, self.close)
-                return
+            self.lbl_state.setText('正在停止演奏…')
+            self._update_mini()
+            event.ignore()
+            QTimer.singleShot(50, self.close)
+            return
         self._save_mini_position()
         self._mini.hide()
         self._preprocess_queue.put(None)
