@@ -1,7 +1,14 @@
 TITLE=小星星
 BPM=100
+// 传统公版旋律；4/4，1=C，完整六句 A A B B A A。
+// 谱源：Pliktra / Dimitris Antonakis，CC BY 4.0
+// commit 159a88a33762c35dc453645a2e6a0cdc576d4b23
+// raw: https://raw.githubusercontent.com/dimantonak/pliktra/159a88a33762c35dc453645a2e6a0cdc576d4b23/js/app.js
+// SHA-256: 85fd50b4b107689e87623040ccfdbf27b8e1716666c59e80d62ec287481af0cb
 
-1 1 5 5 6 6 5 - 4 4 3 3 2 2 1 -
-1 1 5 5 6 6 5 - 4 4 3 3 2 2 1 -
-5 5 4 4 3 3 2 - 5 5 4 4 3 3 2 -
-1 1 5 5 6 6 5 - 4 4 3 3 2 2 1 -
+1 1 5 5 | 6 6 5 - |
+4 4 3 3 | 2 2 1 - |
+5 5 4 4 | 3 3 2 - |
+5 5 4 4 | 3 3 2 - |
+1 1 5 5 | 6 6 5 - |
+4 4 3 3 | 2 2 1 - |

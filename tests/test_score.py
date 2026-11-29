@@ -33,11 +33,38 @@ class ScoreTests(unittest.TestCase):
     def test_bundled_scores(self):
         root = Path(__file__).resolve().parents[1]
         fixture = Path(__file__).resolve().parent / 'fixtures' / 'sample.mid'
-        for path, count in ((fixture, 42), (root / 'scores' / '小星星.txt', 56)):
+        for path, count in ((fixture, 42), (root / 'scores' / '小星星.txt', 42)):
             with self.subTest(name=path.name):
                 score = load_score(path)
                 self.assertEqual(len(score.events), count)
                 self.assertEqual(len(build_play_notes(score.events)[0]), count)
+
+    def test_bundled_twinkle_keeps_complete_verified_form(self):
+        root = Path(__file__).resolve().parents[1]
+        score = load_score(root / 'scores' / '小星星.txt')
+        phrases = (
+            (60, 60, 67, 67, 69, 69, 67),
+            (65, 65, 64, 64, 62, 62, 60),
+            (67, 67, 65, 65, 64, 64, 62),
+            (67, 67, 65, 65, 64, 64, 62),
+            (60, 60, 67, 67, 69, 69, 67),
+            (65, 65, 64, 64, 62, 62, 60),
+        )
+        expected = []
+        phrase_start = 0
+        for phrase in phrases:
+            for index, pitch in enumerate(phrase):
+                expected.append((pitch, phrase_start + index, 2 if index == 6 else 1))
+            phrase_start += 8
+        actual = [
+            (event.pitch, round(event.start * 100 / 60, 3),
+             round(event.duration * 100 / 60, 3))
+            for event in score.events
+        ]
+        self.assertEqual(actual, expected)
+        self.assertAlmostEqual(score.length, 28.8)
+        notes, _, dropped = build_play_notes(score.events, speed=1.0)
+        self.assertEqual((len(notes), dropped), (42, 0))
 
     def test_basic_txt_retains_rests_and_extensions(self):
         score = self.load_text('TITLE=测试\nBPM=120\n0 | ^#1-- - // 延长\n i | 0--\n')
