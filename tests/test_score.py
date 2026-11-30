@@ -32,7 +32,7 @@ class ScoreTests(unittest.TestCase):
     def test_bundled_scores(self):
         root = Path(__file__).resolve().parents[1]
         fixture = Path(__file__).resolve().parent / 'fixtures' / 'sample.mid'
-        for path, count in ((fixture, 42), (root / 'scores' / '小星星.txt', 56)):
+        for path, count in ((fixture, 42), (root / 'scores' / '富士山下.txt', 431)):
             with self.subTest(name=path.name):
                 score = load_score(path)
                 self.assertEqual(len(score.events), count)
