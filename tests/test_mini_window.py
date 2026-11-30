@@ -1,10 +1,13 @@
+import json
 import os
 import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import mido
 
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtTest import QSignalSpy, QTest
@@ -12,6 +15,7 @@ from PySide6.QtWidgets import QApplication, QListWidget, QMessageBox, QPushButto
 
 from core.engine import PlaybackOptions
 from core.input_backend import DryRunBackend
+from core.midi_preprocess import MidiPreprocessOptions
 from core.updater import RemoteScore, UpdateCheck, UpdateError, git_blob_sha
 from ui import main_window
 
@@ -26,6 +30,7 @@ class MiniWindowTest(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         root = Path(folder.name)
+        self.scores_dir = root
         (root / 'a.txt').write_text('TITLE=第一首\nBPM=60\n1-- 2', encoding='utf-8')
         (root / 'b.txt').write_text('TITLE=第二首\nBPM=60\n3-- 4', encoding='utf-8')
         (root / 'c.txt').write_text('TITLE=第三首\nBPM=60\n5-- 6', encoding='utf-8')
@@ -33,6 +38,12 @@ class MiniWindowTest(unittest.TestCase):
         context = patch.multiple(main_window, SCORES_DIR=root, QSettings=self.make_settings)
         context.start()
         self.addCleanup(context.stop)
+        appdata_patch = patch.object(
+            main_window.QStandardPaths, 'writableLocation',
+            return_value=str(root / 'appdata'),
+        )
+        appdata_patch.start()
+        self.addCleanup(appdata_patch.stop)
         hotkey_start = patch.object(main_window.GlobalHotkeys, 'start')
         hotkey_start.start()
         self.addCleanup(hotkey_start.stop)
@@ -59,6 +70,27 @@ class MiniWindowTest(unittest.TestCase):
                 self.fail('Timed out waiting for the Qt window to update')
             self.app.processEvents()
             time.sleep(0.005)
+
+    @staticmethod
+    def write_midi(path, variation=0):
+        midi = mido.MidiFile(type=1, ticks_per_beat=1000)
+        piano = midi.add_track()
+        melody = midi.add_track()
+        piano.append(mido.MetaMessage('track_name', name='Piano accompaniment'))
+        piano.append(mido.Message('program_change', program=0))
+        melody.append(mido.MetaMessage('track_name', name='Lead melody'))
+        melody.append(mido.Message('program_change', program=73))
+        for index, pitch in enumerate((72, 74, 76, 79, 81, 79, 76, 74)):
+            start = index * 400
+            piano.extend((
+                mido.Message('note_on', note=pitch - 12 + variation, time=400 if index else 0),
+                mido.Message('note_off', note=pitch - 12 + variation, time=300),
+            ))
+            melody.extend((
+                mido.Message('note_on', note=pitch + variation, time=400 if index else 0),
+                mido.Message('note_off', note=pitch + variation, time=320),
+            ))
+        midi.save(path)
 
     def choose_song(self, row):
         mini = self.window._mini
@@ -104,6 +136,419 @@ class MiniWindowTest(unittest.TestCase):
         closed = QSignalSpy(reopened.closed)
         self.close_window(reopened)
         self.assertEqual(closed.count(), 1)
+
+    def test_song_speed_and_transpose_are_remembered_per_song(self):
+        window = self.window
+        window.chk_auto_fit.setChecked(False)
+        window.list_scores.setCurrentRow(0)
+        window.slider_speed.setValue(80)
+        window.spin_transpose.setValue(2)
+
+        window.list_scores.setCurrentRow(1)
+        self.assertEqual(window.slider_speed.value(), 100)
+        self.assertEqual(window.spin_transpose.value(), 0)
+        window.slider_speed.setValue(120)
+        window.spin_transpose.setValue(-3)
+
+        window.list_scores.setCurrentRow(0)
+        self.assertEqual(window.slider_speed.value(), 80)
+        self.assertEqual(window.spin_transpose.value(), 2)
+        self.wait_for(lambda: window._plan is not None)
+        self.assertEqual(window._plan[2], 2)
+
+        self.close_window(window)
+        reopened = self.open_window()
+        self.assertEqual(reopened.slider_speed.value(), 80)
+        self.assertEqual(reopened.spin_transpose.value(), 2)
+        reopened.list_scores.setCurrentRow(1)
+        self.assertEqual(reopened.slider_speed.value(), 120)
+        self.assertEqual(reopened.spin_transpose.value(), -3)
+
+    def test_song_preferences_do_not_transfer_between_local_and_git(self):
+        window = self.window
+        window.list_scores.setCurrentRow(0)
+        window.slider_speed.setValue(80)
+
+        manifest = self.scores_dir / '.git-scores.json'
+        manifest.write_text(json.dumps({'version': 1, 'scores': ['a.txt']}), encoding='utf-8')
+        window._refresh_scores()
+        self.assertEqual(window.slider_speed.value(), 100)
+
+        window.slider_speed.setValue(120)
+        manifest.write_text(json.dumps({'version': 1, 'scores': []}), encoding='utf-8')
+        window._refresh_scores()
+        self.assertEqual(window.slider_speed.value(), 80)
+
+    def test_library_displays_and_filters_git_and_local_sources(self):
+        window = self.window
+        manifest = self.scores_dir / '.git-scores.json'
+        manifest.write_text(json.dumps({'version': 1, 'scores': ['a.txt', 'b.txt']}), encoding='utf-8')
+        window._refresh_scores()
+
+        self.assertEqual(window.btn_add.text(), '新增歌曲…')
+        self.assertEqual(window.list_scores.count(), 3)
+        self.assertEqual(
+            [window.list_scores.item(row).text() for row in range(3)],
+            ['[Git] a', '[Git] b', '[本地] c'],
+        )
+        self.assertEqual(
+            [window.list_scores.item(row).data(main_window._SCORE_SOURCE_ROLE) for row in range(3)],
+            ['git', 'git', 'local'],
+        )
+        self.assertIn('Git 内置 2', window.lbl_library_summary.text())
+        self.assertIn('本地 1', window.lbl_library_summary.text())
+        mini_library = window._mini.findChild(QListWidget, 'miniScoreList')
+        self.assertEqual(mini_library.item(2).text(), '[本地] c')
+
+        window.combo_score_source.setCurrentIndex(2)
+        self.assertEqual(window.list_scores.count(), 1)
+        self.assertEqual(window._selected_path(), self.scores_dir / 'c.txt')
+        window.edit_score_search.setText('c')
+        self.assertEqual(window.list_scores.count(), 1)
+        window.edit_score_search.setText('不存在')
+        self.assertEqual(window.list_scores.count(), 0)
+        self.assertFalse(window.btn_delete.isEnabled())
+        self.assertIn('当前筛选没有匹配曲目', window.lbl_info.text())
+
+        window.edit_score_search.clear()
+        window.combo_score_source.setCurrentIndex(0)
+        self.assertEqual(window.list_scores.count(), 3)
+
+    def test_delete_local_score_requires_confirmation_and_clears_cached_state(self):
+        window = self.window
+        window.list_scores.setCurrentRow(2)
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+        path = self.scores_dir / 'c.txt'
+        cache_key = (path, '0' * 64, 'txt', '')
+        window._score_cache[cache_key] = (window._plan[0], None)
+        window._source_hashes[path] = ((path.stat().st_size, path.stat().st_mtime_ns), '0' * 64)
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No):
+            window.btn_delete.click()
+        self.assertTrue(path.exists())
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+            window.btn_delete.click()
+
+        self.assertFalse(path.exists())
+        self.assertEqual(window.list_scores.count(), 2)
+        self.assertEqual(window._mini.findChild(QListWidget, 'miniScoreList').count(), 2)
+        self.assertNotIn(cache_key, window._score_cache)
+        self.assertNotIn(path, window._source_hashes)
+        self.assertIn('已删除本地曲目', window.lbl_update.text())
+        self.assertIn('已删除本地曲目', window.txt_log.toPlainText())
+
+    def test_delete_git_score_warns_that_update_can_restore_it(self):
+        window = self.window
+        manifest = self.scores_dir / '.git-scores.json'
+        manifest.write_text(json.dumps({'version': 1, 'scores': ['a.txt']}), encoding='utf-8')
+        window._refresh_scores()
+        window.list_scores.setCurrentRow(0)
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes) as question:
+            window.btn_delete.click()
+
+        self.assertFalse((self.scores_dir / 'a.txt').exists())
+        self.assertIn('Git 内置曲目', question.call_args.args[2])
+        self.assertIn('重新下载', question.call_args.args[2])
+
+    def test_delete_failure_keeps_score_and_reports_error(self):
+        window = self.window
+        window.list_scores.setCurrentRow(2)
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+        path = self.scores_dir / 'c.txt'
+
+        with (patch.object(Path, 'unlink', side_effect=PermissionError('locked')),
+              patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes),
+              patch.object(QMessageBox, 'warning') as warning):
+            window.btn_delete.click()
+
+        self.assertTrue(path.exists())
+        self.assertEqual(window.list_scores.count(), 3)
+        warning.assert_called_once()
+        self.assertIn('locked', warning.call_args.args[2])
+
+    def test_library_management_controls_follow_playback_state(self):
+        window = self.window
+        window.list_scores.setCurrentRow(0)
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+        window._state = 'playing'
+        window._update_controls()
+        self.assertFalse(window.btn_delete.isEnabled())
+        self.assertFalse(window.btn_add.isEnabled())
+        self.assertFalse(window.edit_score_search.isEnabled())
+        self.assertFalse(window.combo_score_source.isEnabled())
+
+        window._state = 'idle'
+        window._update_controls()
+        self.assertTrue(window.btn_delete.isEnabled())
+        self.assertTrue(window.btn_add.isEnabled())
+        self.assertTrue(window.edit_score_search.isEnabled())
+        self.assertTrue(window.combo_score_source.isEnabled())
+
+    def test_import_resets_filters_and_selects_new_local_song(self):
+        window = self.window
+        manifest = self.scores_dir / '.git-scores.json'
+        manifest.write_text(json.dumps({'version': 1, 'scores': ['a.txt']}), encoding='utf-8')
+        window._refresh_scores()
+        window.combo_score_source.setCurrentIndex(1)
+        window.edit_score_search.setText('a')
+        incoming = self.scores_dir / 'incoming'
+        incoming.mkdir()
+        source = incoming / 'new-song.txt'
+        source.write_text('TITLE=新歌\nBPM=60\n1-- 2', encoding='utf-8')
+
+        window._import_scores([source])
+
+        self.assertEqual(window.combo_score_source.currentData(), 'all')
+        self.assertEqual(window.edit_score_search.text(), '')
+        self.assertEqual(window._selected_path(), self.scores_dir / source.name)
+        self.assertEqual(window.list_scores.currentItem().text(), '[本地] new-song')
+        self.assertEqual((self.scores_dir / source.name).read_bytes(), source.read_bytes())
+
+    def test_midi_import_preprocesses_copy_without_touching_source_or_scores_cache(self):
+        incoming = self.scores_dir / 'incoming'
+        incoming.mkdir()
+        source = incoming / 'imported.mid'
+        self.write_midi(source)
+        original = source.read_bytes()
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+
+        self.window._import_scores([source])
+        destination = self.scores_dir / source.name
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None
+                      and 'MIDI 预处理完成' in self.window.txt_log.toPlainText())
+
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(destination.read_bytes(), original)
+        self.assertEqual(self.window._plan[0].midi_analysis.selected.track, 1)
+        self.assertTrue(self.window.btn_midi.isEnabled())
+        self.assertIn('声部', self.window.lbl_info.text())
+        self.assertTrue(list(Path(cache.name).glob('*.json')))
+        self.assertFalse(list(self.scores_dir.rglob('*.json')))
+
+        self.write_midi(source, variation=1)
+        self.window._import_scores([source])
+        self.assertEqual(destination.read_bytes(), original)
+        self.assertIn('未覆盖', self.window.txt_log.toPlainText())
+
+    def test_import_does_not_overwrite_when_existence_check_is_stale(self):
+        incoming = self.scores_dir / 'incoming'
+        incoming.mkdir()
+        source = incoming / 'race.txt'
+        source.write_text('TITLE=新文件\nBPM=60\n1-- 2', encoding='utf-8')
+        destination = self.scores_dir / source.name
+        destination.write_text('TITLE=本地文件\nBPM=60\n3-- 4', encoding='utf-8')
+        original = destination.read_bytes()
+        original_exists = Path.exists
+
+        def stale_exists(path):
+            return False if path == destination else original_exists(path)
+
+        with patch.object(Path, 'exists', stale_exists):
+            self.window._import_scores([source])
+
+        self.assertEqual(destination.read_bytes(), original)
+        self.assertIn('未覆盖', self.window.txt_log.toPlainText())
+
+    def test_failed_import_removes_partial_destination(self):
+        incoming = self.scores_dir / 'incoming'
+        incoming.mkdir()
+        source = incoming / 'partial.txt'
+        source.write_text('TITLE=新文件\nBPM=60\n1-- 2', encoding='utf-8')
+        destination = self.scores_dir / source.name
+
+        with patch.object(main_window.shutil, 'copyfileobj', side_effect=OSError('disk full')):
+            self.window._import_scores([source])
+
+        self.assertFalse(destination.exists())
+        self.assertIn('disk full', self.window.txt_log.toPlainText())
+
+    def test_speed_and_transpose_reuse_cached_source_hash(self):
+        path = self.scores_dir / 'hash-reuse.mid'
+        self.write_midi(path)
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+
+        with patch.object(main_window, 'sha256_file', side_effect=AssertionError('重复计算哈希')) as digest:
+            self.window.slider_speed.setValue(80)
+            self.window.spin_transpose.setValue(2)
+            self.app.processEvents()
+
+        digest.assert_not_called()
+        self.assertIsNotNone(self.window._plan)
+        self.assertEqual(self.window.slider_speed.value(), 80)
+        self.assertEqual(self.window.spin_transpose.value(), 2)
+
+    def test_midi_manual_override_is_remembered_and_reset_when_content_changes(self):
+        path = self.scores_dir / 'melody.mid'
+        self.write_midi(path)
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+        original_hash = self.window._plan[0].midi_analysis.source_sha256
+        self.assertEqual(self.window._plan[0].midi_analysis.selected.track, 1)
+
+        self.window._apply_midi_options(MidiPreprocessOptions(mode='manual', track=0, channel=0))
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis.options.mode == 'manual')
+        self.assertEqual(self.window._plan[0].midi_analysis.selected.track, 0)
+        self.window.list_scores.setCurrentRow(0)
+        self.wait_for(lambda: self.window._plan is not None and self.window._plan[0].name == '第一首')
+        melody_row = next(row for row in range(self.window.list_scores.count())
+                          if Path(self.window.list_scores.item(row).data(Qt.UserRole)) == path)
+        self.window.list_scores.setCurrentRow(melody_row)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis.options.mode == 'manual')
+
+        self.close_window(self.window)
+        reopened = self.open_window()
+        reopened._midi_cache_dir = Path(cache.name)
+        reopened.list_scores.setCurrentRow(melody_row)
+        self.wait_for(lambda: reopened._plan is not None
+                      and reopened._plan[0].midi_analysis.options.mode == 'manual')
+        self.assertEqual(reopened._plan[0].midi_analysis.selected.track, 0)
+
+        self.write_midi(path, variation=1)
+        reopened._refresh_scores()
+        self.wait_for(lambda: reopened._plan is not None
+                      and reopened._plan[0].midi_analysis.source_sha256 != original_hash
+                      and reopened._plan[0].midi_analysis.options.mode == 'auto')
+        self.assertEqual(reopened._plan[0].midi_analysis.selected.track, 1)
+
+    def test_midi_voice_dialog_lists_candidates_and_switches_modes(self):
+        path = self.scores_dir / 'voices.mid'
+        self.write_midi(path)
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+
+        with patch.object(main_window.QDialog, 'exec', return_value=0):
+            self.window._open_midi_voices()
+        dialog = self.window.findChild(main_window.QDialog, 'midiVoicesDialog')
+        self.assertIsNotNone(dialog)
+        table = dialog.findChild(main_window.QTableWidget, 'midiCandidateTable')
+        self.assertEqual(table.rowCount(), 2)
+        dialog.findChild(QPushButton, 'midiLegacy').click()
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis.options.mode == 'legacy')
+        self.assertEqual(self.window._plan[0].midi_analysis.confidence_level, 'legacy')
+        dialog.close()
+        dialog.deleteLater()
+        self.app.processEvents()
+
+        with patch.object(main_window.QDialog, 'exec', return_value=0):
+            self.window._open_midi_voices()
+        dialog = self.window.findChild(main_window.QDialog, 'midiVoicesDialog')
+        dialog.findChild(QPushButton, 'midiAuto').click()
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis.options.mode == 'auto')
+        self.assertEqual(self.window._plan[0].midi_analysis.selected.track, 1)
+        dialog.close()
+        dialog.deleteLater()
+        self.app.processEvents()
+
+    def test_midi_playback_uses_only_global_octave_fit(self):
+        path = self.scores_dir / 'low-melody.mid'
+        self.write_midi(path, variation=-36)
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+
+        self.assertFalse(self.window.spin_transpose.isEnabled())
+        self.window.spin_transpose.setValue(7)
+        self.assertEqual(self.window._plan[2], 12)
+        self.assertEqual(len(self.window._plan[1]), 8)
+        self.assertTrue(self.window.btn_midi_adapt.isEnabled())
+        self.window.chk_auto_fit.setChecked(False)
+        self.assertEqual(self.window._plan[2], 0)
+        self.assertEqual(self.window._plan[1], [])
+        self.window.chk_auto_fit.setChecked(True)
+        self.assertEqual(self.window._plan[2], 12)
+
+    def test_midi_adapt_dialog_shows_analysis_and_octave_preview(self):
+        path = self.scores_dir / 'adapt-preview.mid'
+        self.write_midi(path, variation=-36)
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+
+        with patch.object(main_window.QDialog, 'exec', return_value=0):
+            self.window._open_midi_adapt()
+        dialog = self.window.findChild(main_window.QDialog, 'midiAdaptDialog')
+        self.assertIsNotNone(dialog)
+        table = dialog.findChild(main_window.QTableWidget, 'midiAdaptCandidateTable')
+        self.assertEqual(table.rowCount(), 2)
+        self.assertEqual(table.columnCount(), 9)
+        self.assertEqual(table.horizontalHeaderItem(5).text(), '起音')
+        preview = dialog.findChild(main_window.QLabel, 'midiAdaptPreview')
+        self.assertIn('自动选择 +12', preview.text())
+        octave = dialog.findChild(main_window.QComboBox, 'midiOctaveShift')
+        export_button = dialog.findChild(QPushButton, 'midiExport')
+        octave.setCurrentIndex(1)
+        self.assertIn('手动选择 +0', preview.text())
+        self.assertFalse(export_button.isEnabled())
+        octave.setCurrentIndex(3)
+        self.assertIn('手动选择 +12', preview.text())
+        self.assertTrue(export_button.isEnabled())
+        dialog.close()
+        dialog.deleteLater()
+        self.app.processEvents()
+
+    def test_midi_adapt_dialog_exports_monophonic_file_without_touching_source(self):
+        path = self.scores_dir / 'adapt-export.mid'
+        self.write_midi(path, variation=-36)
+        original = path.read_bytes()
+        destination = self.scores_dir.parent / 'adapted.mid'
+        cache = TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.window._midi_cache_dir = Path(cache.name)
+        self.window._refresh_scores(path)
+        self.wait_for(lambda: self.window._plan is not None
+                      and self.window._plan[0].midi_analysis is not None)
+
+        with (patch.object(main_window.QDialog, 'exec', return_value=0),
+              patch.object(main_window.QFileDialog, 'getSaveFileName', return_value=(str(destination), '')),
+              patch.object(main_window.QMessageBox, 'information')):
+            self.window._open_midi_adapt()
+            dialog = self.window.findChild(main_window.QDialog, 'midiAdaptDialog')
+            dialog.findChild(QPushButton, 'midiExport').click()
+            self.wait_for(lambda: destination.exists() and not self.window._midi_exporting)
+            self.assertIn('MIDI 导出完成', self.window.txt_log.toPlainText())
+            preview = dialog.findChild(main_window.QLabel, 'midiAdaptPreview')
+            self.assertNotIn('正在后台导出', preview.text())
+            self.assertTrue(dialog.findChild(QPushButton, 'midiExport').isEnabled())
+            dialog.close()
+            dialog.deleteLater()
+            self.app.processEvents()
+
+        self.assertEqual(path.read_bytes(), original)
+        exported = mido.MidiFile(destination)
+        self.assertEqual(exported.type, 0)
+        self.assertEqual(len(exported.tracks), 1)
+        pitches = [message.note for message in exported.tracks[0]
+                   if message.type == 'note_on' and message.velocity > 0]
+        self.assertEqual(pitches, [48, 50, 52, 55, 57, 55, 52, 50])
 
     def test_local_shortcut_defers_to_registered_global_shortcut(self):
         window = self.window
@@ -217,6 +662,68 @@ class MiniWindowTest(unittest.TestCase):
         self.assertIn('曲库已更新', self.window.lbl_update.text())
         self.assertTrue(self.window.btn_update.isEnabled())
         information.assert_called_once()
+
+    def test_frozen_update_installs_complete_application_package(self):
+        release = main_window.ApplicationRelease(
+            version='1.1.0',
+            tag='v1.1.0',
+            asset_name='HarmonicaPlayer-1.1.0-windows-x64.zip',
+            download_url='https://github.com/example/releases/download/v1.1.0/update.zip',
+            size=10,
+            sha256='0' * 64,
+        )
+        prepared = Mock(spec=main_window.PreparedUpdate)
+        with (patch.object(main_window.sys, 'frozen', True, create=True),
+              patch.object(main_window.ApplicationUpdater, 'check_for_update', return_value=release),
+              patch.object(main_window.ApplicationUpdater, 'prepare_update', return_value=prepared) as prepare,
+              patch.object(main_window.ScoreUpdater, 'check_for_updates') as check_scores,
+              patch.object(main_window.QMessageBox, 'question',
+                           return_value=QMessageBox.StandardButton.Yes),
+              patch.object(self.window, 'close') as close):
+            self.window.btn_update.click()
+            self.wait_for(lambda: prepared.launch.called and close.called)
+
+        prepare.assert_called_once()
+        check_scores.assert_not_called()
+        prepared.launch.assert_called_once_with()
+        prepared.cleanup.assert_not_called()
+        self.assertFalse(self.window._updating)
+
+    def test_cancelling_application_update_restores_controls(self):
+        release = main_window.ApplicationRelease(
+            version='1.1.0', tag='v1.1.0', asset_name='update.zip',
+            download_url='https://github.com/example/update.zip', size=10, sha256='0' * 64,
+        )
+        with (patch.object(main_window.sys, 'frozen', True, create=True),
+              patch.object(main_window.ApplicationUpdater, 'check_for_update', return_value=release),
+              patch.object(main_window.ApplicationUpdater, 'prepare_update') as prepare,
+              patch.object(main_window.QMessageBox, 'question',
+                           return_value=QMessageBox.StandardButton.No)):
+            self.window.btn_update.click()
+            self.wait_for(lambda: not self.window._updating)
+
+        prepare.assert_not_called()
+        self.assertTrue(self.window.btn_update.isEnabled())
+        self.assertIn('已取消', self.window.lbl_update.text())
+
+    def test_application_package_failure_restores_controls(self):
+        release = main_window.ApplicationRelease(
+            version='1.1.0', tag='v1.1.0', asset_name='update.zip',
+            download_url='https://github.com/example/update.zip', size=10, sha256='0' * 64,
+        )
+        with (patch.object(main_window.sys, 'frozen', True, create=True),
+              patch.object(main_window.ApplicationUpdater, 'check_for_update', return_value=release),
+              patch.object(main_window.ApplicationUpdater, 'prepare_update',
+                           side_effect=UpdateError('校验失败')),
+              patch.object(main_window.QMessageBox, 'question',
+                           return_value=QMessageBox.StandardButton.Yes),
+              patch.object(main_window.QMessageBox, 'warning') as warning):
+            self.window.btn_update.click()
+            self.wait_for(lambda: not self.window._updating)
+
+        self.assertTrue(self.window.btn_update.isEnabled())
+        self.assertEqual(self.window.lbl_update.text(), '更新失败')
+        warning.assert_called_once()
 
     @staticmethod
     def without_countdown(**options):

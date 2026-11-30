@@ -29,6 +29,7 @@ MAIN_WINDOW_STYLE = '''
     QLabel#subtitle { color: #B4C6DB; font-size: 13px; }
     QLabel#info { color: #B8CBE2; font-size: 12px; }
     QLabel#hint { color: #A7BBD4; font-size: 12px; }
+    QLabel#librarySummary { color: #8FA8C4; font-size: 11px; }
     QLabel#trackTitle { color: #E4EFFF; font-size: 15px; font-weight: 700; }
     QLabel#progress { color: #B4CBE6; font-size: 12px; }
     QGroupBox {
@@ -68,7 +69,7 @@ MAIN_WINDOW_STYLE = '''
         max-height: 5px;
     }
     QProgressBar#trackProgress::chunk { background-color: #86B6FF; border-radius: 2px; }
-    QListWidget, QPlainTextEdit, QLineEdit, QSpinBox {
+    QListWidget, QPlainTextEdit, QLineEdit, QSpinBox, QComboBox {
         background-color: #101A29;
         border: 1px solid #344960;
         border-radius: 6px;
@@ -76,13 +77,21 @@ MAIN_WINDOW_STYLE = '''
         selection-background-color: #2F517A;
         selection-color: #F4F8FD;
     }
-    QListWidget:focus, QPlainTextEdit:focus, QLineEdit:focus, QSpinBox:focus {
+    QListWidget:focus, QPlainTextEdit:focus, QLineEdit:focus, QSpinBox:focus, QComboBox:focus {
         border-color: #77A9E4;
     }
-    QLineEdit:disabled, QSpinBox:disabled {
+    QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {
         color: #8DA1B8;
         background-color: #172231;
         border-color: #2B3C53;
+    }
+    QComboBox::drop-down { border: 0; width: 18px; }
+    QComboBox QAbstractItemView {
+        background-color: #142236;
+        color: #DFEAF8;
+        border: 1px solid #3B526E;
+        selection-background-color: #2F517A;
+        selection-color: #F4F8FD;
     }
     QListWidget#scoreList { padding: 4px; outline: none; alternate-background-color: #142236; }
     QListWidget#scoreList::item {
@@ -132,6 +141,14 @@ MAIN_WINDOW_STYLE = '''
     QPushButton#importButton:hover { background-color: #35577E; border-color: #7296BC; }
     QPushButton#importButton:pressed { background-color: #233B59; }
     QPushButton#importButton:focus { border-color: #A0C8FF; }
+    QPushButton#deleteButton:enabled {
+        color: #F1CAD2;
+        background-color: #332A39;
+        border-color: #614557;
+    }
+    QPushButton#deleteButton:hover { background-color: #473244; border-color: #8E6178; }
+    QPushButton#deleteButton:pressed { background-color: #2B2230; }
+    QPushButton#deleteButton:focus { border-color: #F1CAD2; }
     QPushButton#miniLauncher {
         color: #DBECFF;
         background-color: #263E5B;

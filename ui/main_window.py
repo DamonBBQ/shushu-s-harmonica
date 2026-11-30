@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import json
+import queue
 import shutil
 import sys
 import threading
 import time
 from collections import Counter, OrderedDict
 from pathlib import Path
+from statistics import median
 
-from PySide6.QtCore import QObject, QPoint, QSettings, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QSettings, QSignalBlocker, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
+    QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -21,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -28,10 +35,13 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from core.app_updater import ApplicationRelease, ApplicationUpdater, PreparedUpdate
 from core.engine import PlaybackOptions, Player
 from core.hotkeys import (
     HOTKEY_EMERGENCY,
@@ -47,9 +57,17 @@ from core.input_backend import (
     foreground_process_name,
     is_process_elevated,
 )
-from core.mapping import build_play_notes, describe_action
-from core.score import load_score
-from core.updater import ScoreUpdater
+from core.mapping import OCTAVE_SHIFTS, RANGE_HIGH, RANGE_LOW, build_play_notes, describe_action, fit_octave
+from core.midi_adapt import MidiExportResult, export_harmonica_midi
+from core.midi_preprocess import (
+    MIDI_PREPROCESS_VERSION,
+    MidiPreprocessOptions,
+    preprocess_midi,
+    sha256_file,
+)
+from core.score import SCORE_SUFFIXES, is_midi_path, load_score
+from core.updater import ScoreUpdater, UpdateError
+from core.version import __version__
 from ui.mini_window import DEFAULT_OPACITY, MAX_OPACITY, MIN_OPACITY, MiniWindow
 from ui.theme import FOREGROUND_MATCH, FOREGROUND_MUTED, MAIN_WINDOW_STYLE, state_color
 
@@ -59,7 +77,11 @@ else:
     SCORES_DIR = Path(__file__).resolve().parent.parent / 'scores'
 
 _ACTIVE_STATES = ('countdown', 'playing', 'paused', 'waiting_game')
-_SCORE_SUFFIXES = ('.mid', '.midi', '.txt')
+_SCORE_SUFFIXES = SCORE_SUFFIXES
+_SCORE_SOURCE_ROLE = Qt.UserRole + 1
+_SONG_PREFERENCES_KEY = 'playback/songPreferences'
+_DEFAULT_SPEED_PERCENT = 100
+_DEFAULT_TRANSPOSE = 0
 
 _STATE_TEXT = {
     'idle': '空闲',
@@ -78,7 +100,11 @@ class _Bridge(QObject):
     log = Signal(str)
     progress = Signal(int, int, str)
     score_read = Signal(object, object, object)
+    midi_preprocessed = Signal(object, object, object)
+    midi_exported = Signal(object, object)
     update_progress = Signal(int, int, str)
+    app_update_checked = Signal(object)
+    app_update_ready = Signal(object)
     update_checked = Signal(object)
     update_installed = Signal(object)
     update_failed = Signal(str)
@@ -100,7 +126,11 @@ class MainWindow(QMainWindow):
         self._bridge.log.connect(self._append_log)
         self._bridge.progress.connect(self._on_progress)
         self._bridge.score_read.connect(self._on_score_read)
+        self._bridge.midi_preprocessed.connect(self._on_midi_preprocessed)
+        self._bridge.midi_exported.connect(self._on_midi_exported)
         self._bridge.update_progress.connect(self._on_update_progress)
+        self._bridge.app_update_checked.connect(self._on_app_update_checked)
+        self._bridge.app_update_ready.connect(self._on_app_update_ready)
         self._bridge.update_checked.connect(self._on_update_checked)
         self._bridge.update_installed.connect(self._on_update_installed)
         self._bridge.update_failed.connect(self._on_update_failed)
@@ -111,11 +141,20 @@ class MainWindow(QMainWindow):
         self._state = 'idle'
         self._closing = False
         self._updating = False
+        self._midi_exporting = False
         self._score_loading = False
+        self._score_request: tuple | None = None
         self._score_cache = OrderedDict()
+        self._source_hashes: dict[Path, tuple[tuple[int, int], str]] = {}
+        self._midi_cache_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)) / 'midi-preprocess'
+        self._preprocess_queue: queue.Queue[Path | None] = queue.Queue()
+        self._preprocess_worker: threading.Thread | None = None
+        self._low_confidence_notified: set[str] = set()
         self._plan = None
         self._pending_mini_score: Path | None = None
         self._settings = QSettings('DamonBBQ', 'shushu-s-harmonica')
+        self._managed_scores: set[str] = set()
+        self._empty_library_text = '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
 
         self._build_ui()
         self._build_mini_window()
@@ -157,7 +196,7 @@ class MainWindow(QMainWindow):
         titles.setSpacing(3)
         title = QLabel('口琴自动演奏器')
         title.setObjectName('title')
-        subtitle = QLabel('三角洲行动 · MIDI 与简谱 TXT')
+        subtitle = QLabel(f'三角洲行动 · MIDI/MDI/RMI 与简谱 TXT · v{__version__}')
         subtitle.setObjectName('subtitle')
         titles.addWidget(title)
         titles.addWidget(subtitle)
@@ -176,27 +215,66 @@ class MainWindow(QMainWindow):
         library = QGroupBox('曲库')
         library.setObjectName('libraryCard')
         left = QVBoxLayout(library)
-        left.setSpacing(10)
+        left.setSpacing(8)
         self.list_scores = QListWidget()
         self.list_scores.setObjectName('scoreList')
         self.list_scores.setAlternatingRowColors(True)
+        self.list_scores.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_scores.customContextMenuRequested.connect(self._show_library_menu)
         self.list_scores.currentItemChanged.connect(self._on_score_selected)
         self.list_scores.itemDoubleClicked.connect(lambda *_: self._start_play())
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        self.btn_add = QPushButton('添加曲谱…')
+        self._delete_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self.list_scores)
+        self._delete_shortcut.setAutoRepeat(False)
+        self._delete_shortcut.activated.connect(self._delete_selected_score)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        self.btn_add = QPushButton('新增歌曲…')
         self.btn_add.setObjectName('importButton')
+        self.btn_add.setToolTip('导入 TXT、MID、MIDI、MDI 或 RMI；同名文件不会覆盖')
         self.btn_add.clicked.connect(self._add_score)
+        self.btn_delete = QPushButton('删除')
+        self.btn_delete.setObjectName('deleteButton')
+        self.btn_delete.setToolTip('删除当前选中的曲目；Git 内置曲目下次更新时可能重新下载')
+        self.btn_delete.clicked.connect(self._delete_selected_score)
         self.btn_refresh = QPushButton('刷新')
+        self.btn_refresh.setObjectName('refreshButton')
+        self.btn_refresh.setToolTip('重新扫描 scores 目录，不访问网络')
         self.btn_refresh.clicked.connect(lambda: self._refresh_scores())
         self.btn_update = QPushButton('检查更新')
         self.btn_update.setObjectName('updateButton')
-        self.btn_update.setToolTip('从 GitHub main 分支更新 Git 清单中的内置曲谱，本地同名曲目保留')
+        self.btn_update.setToolTip('优先更新完整程序与功能；没有新程序版本时更新内置曲谱，本地曲目保留')
         self.btn_update.clicked.connect(self._check_for_updates)
-        row.addWidget(self.btn_add, 1)
-        row.addWidget(self.btn_refresh)
-        row.addWidget(self.btn_update)
-        left.addLayout(row)
+        actions.addWidget(self.btn_add, 1)
+        actions.addWidget(self.btn_delete)
+        actions.addWidget(self.btn_refresh)
+        actions.addWidget(self.btn_update)
+        left.addLayout(actions)
+
+        filters = QHBoxLayout()
+        filters.setSpacing(6)
+        self.edit_score_search = QLineEdit()
+        self.edit_score_search.setObjectName('scoreSearch')
+        self.edit_score_search.setPlaceholderText('搜索歌曲或文件名')
+        self.edit_score_search.setClearButtonEnabled(True)
+        self.edit_score_search.setToolTip('按歌曲名或文件名搜索；不区分大小写')
+        self.edit_score_search.textChanged.connect(lambda _: self._refresh_scores())
+        self.combo_score_source = QComboBox()
+        self.combo_score_source.setObjectName('scoreSourceFilter')
+        self.combo_score_source.setMinimumWidth(104)
+        self.combo_score_source.setToolTip('按曲目来源筛选')
+        self.combo_score_source.addItem('全部来源', 'all')
+        self.combo_score_source.addItem('Git 内置', 'git')
+        self.combo_score_source.addItem('本地曲目', 'local')
+        self.combo_score_source.currentIndexChanged.connect(lambda _: self._refresh_scores())
+        filters.addWidget(self.edit_score_search, 1)
+        filters.addWidget(self.combo_score_source)
+        left.addLayout(filters)
+
+        self.lbl_library_summary = QLabel('')
+        self.lbl_library_summary.setObjectName('librarySummary')
+        self.lbl_library_summary.setWordWrap(True)
+        left.addWidget(self.lbl_library_summary)
         self.lbl_update = QLabel('')
         self.lbl_update.setObjectName('hint')
         self.lbl_update.setWordWrap(True)
@@ -210,6 +288,23 @@ class MainWindow(QMainWindow):
         self.lbl_info.setObjectName('info')
         self.lbl_info.setWordWrap(True)
         details_layout.addWidget(self.lbl_info)
+        self.lbl_midi_hint = QLabel('')
+        self.lbl_midi_hint.setObjectName('hint')
+        self.lbl_midi_hint.setWordWrap(True)
+        details_layout.addWidget(self.lbl_midi_hint)
+        midi_buttons = QHBoxLayout()
+        midi_buttons.setSpacing(8)
+        self.btn_midi = QPushButton('MIDI 声部…')
+        self.btn_midi.setObjectName('midiVoicesButton')
+        self.btn_midi.setToolTip('查看自动识别的旋律声部、置信度，或手动指定轨道与通道')
+        self.btn_midi.clicked.connect(self._open_midi_voices)
+        self.btn_midi_adapt = QPushButton('MIDI 适配/导出…')
+        self.btn_midi_adapt.setObjectName('midiAdaptButton')
+        self.btn_midi_adapt.setToolTip('分析 MIDI，整体选择八度并导出单轨单音旋律')
+        self.btn_midi_adapt.clicked.connect(self._open_midi_adapt)
+        midi_buttons.addWidget(self.btn_midi)
+        midi_buttons.addWidget(self.btn_midi_adapt)
+        details_layout.addLayout(midi_buttons)
         left.addWidget(details)
         body.addWidget(library, 4)
 
@@ -272,9 +367,10 @@ class MainWindow(QMainWindow):
         speed_row.setSpacing(12)
         self.slider_speed = QSlider(Qt.Horizontal)
         self.slider_speed.setRange(50, 200)
-        self.slider_speed.setValue(100)
+        self.slider_speed.setValue(_DEFAULT_SPEED_PERCENT)
         self.slider_speed.setAccessibleName(speed_label.text())
-        self.lbl_speed = QLabel('100%')
+        self.slider_speed.setToolTip('速度按当前曲目自动保存，下次选择时恢复')
+        self.lbl_speed = QLabel(f'{_DEFAULT_SPEED_PERCENT}%')
         self.lbl_speed.setMinimumWidth(self.lbl_speed.fontMetrics().horizontalAdvance('200%'))
         self.lbl_speed.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.slider_speed.valueChanged.connect(self._on_speed_changed)
@@ -286,8 +382,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(transpose_label, 3, 0)
         self.spin_transpose = QSpinBox()
         self.spin_transpose.setRange(-12, 12)
+        self.spin_transpose.setValue(_DEFAULT_TRANSPOSE)
         self.spin_transpose.setSuffix(' 半音')
-        self.spin_transpose.valueChanged.connect(lambda *_: self._update_info())
+        self.spin_transpose.setToolTip('手动移调按当前曲目自动保存，下次选择时恢复')
+        self.spin_transpose.valueChanged.connect(self._on_transpose_changed)
         transpose_label.setBuddy(self.spin_transpose)
         self.spin_transpose.setAccessibleName(transpose_label.text())
         grid.addWidget(self.spin_transpose, 3, 1)
@@ -433,29 +531,67 @@ class MainWindow(QMainWindow):
             self.raise_()
             self.activateWindow()
 
+    def _score_source(self, path: Path) -> str:
+        return 'git' if path.name in self._managed_scores else 'local'
+
+    @staticmethod
+    def _source_name(source: str) -> str:
+        return 'Git 内置' if source == 'git' else '本地'
+
     def _refresh_scores(self, selected: Path | None = None):
         selected = selected or self._selected_path()
+        try:
+            self._managed_scores = ScoreUpdater(SCORES_DIR).managed_score_names()
+        except UpdateError as exc:
+            self._managed_scores = set()
+            self._append_log(f'读取 Git 曲目清单失败，播放偏好按本地曲目处理：{exc}')
+        try:
+            files = sorted(
+                (path for path in SCORES_DIR.iterdir()
+                 if path.suffix.lower() in _SCORE_SUFFIXES and path.is_file()),
+                key=lambda path: path.name.lower()) if SCORES_DIR.is_dir() else []
+        except OSError as exc:
+            self._append_log(f'读取曲库失败：{exc}')
+            files = []
+
+        query = self.edit_score_search.text().strip().casefold()
+        source_filter = self.combo_score_source.currentData()
+        visible_files = [
+            path for path in files
+            if (source_filter == 'all' or self._score_source(path) == source_filter)
+            and (not query or query in path.stem.casefold() or query in path.name.casefold())
+        ]
+        git_count = sum(self._score_source(path) == 'git' for path in files)
+        local_count = len(files) - git_count
+        if len(visible_files) == len(files):
+            self.lbl_library_summary.setText(f'共 {len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
+        else:
+            self.lbl_library_summary.setText(
+                f'显示 {len(visible_files)}/{len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
+        self._empty_library_text = (
+            '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
+            if not files else '当前筛选没有匹配曲目，请调整搜索或来源筛选'
+        )
+
+        stems = Counter(path.stem.casefold() for path in files)
         with QSignalBlocker(self.list_scores):
             self.list_scores.clear()
-            try:
-                files = sorted(
-                    (path for path in SCORES_DIR.iterdir()
-                     if path.suffix.lower() in _SCORE_SUFFIXES and path.is_file()),
-                    key=lambda path: path.name.lower()) if SCORES_DIR.is_dir() else []
-            except OSError as exc:
-                self._append_log(f'读取曲库失败：{exc}')
-                files = []
             selected_row = 0
-            for path in files:
+            for path in visible_files:
                 if path == selected:
                     selected_row = self.list_scores.count()
-                item = QListWidgetItem(path.stem)
+                source = self._score_source(path)
+                badge = 'Git' if source == 'git' else '本地'
+                title = path.name if stems[path.stem.casefold()] > 1 else path.stem
+                item = QListWidgetItem(f'[{badge}] {title}')
                 item.setData(Qt.UserRole, str(path))
-                item.setToolTip(str(path))
+                item.setData(_SCORE_SOURCE_ROLE, source)
+                item.setToolTip(f'{self._source_name(source)}曲目\n{path}')
                 self.list_scores.addItem(item)
-            if files:
+            if visible_files:
                 self.list_scores.setCurrentRow(selected_row)
         self._sync_mini_library()
+        self._restore_song_preferences()
         self._update_info()
 
     def _check_for_updates(self):
@@ -463,18 +599,95 @@ class MainWindow(QMainWindow):
                 or (self._player and self._player.active)):
             return
         self._updating = True
-        self.lbl_update.setText('正在检查 GitHub 曲库…')
-        self._append_log('正在检查在线曲库…')
+        self.lbl_update.setText('正在检查程序与曲库更新…')
+        self._append_log('正在检查在线更新…')
         self._update_controls()
         threading.Thread(target=self._run_update_check, daemon=True).start()
 
     def _run_update_check(self):
         try:
-            check = ScoreUpdater(SCORES_DIR).check_for_updates()
+            release = None
+            if getattr(sys, 'frozen', False):
+                release = ApplicationUpdater().check_for_update()
+            if release is not None:
+                self._bridge.app_update_checked.emit(release)
+            else:
+                check = ScoreUpdater(SCORES_DIR).check_for_updates()
+                self._bridge.update_checked.emit(check)
+        except Exception as exc:
+            self._bridge.update_failed.emit(str(exc))
+
+    def _on_app_update_checked(self, release: ApplicationRelease):
+        if self._closing:
+            return
+        answer = QMessageBox.question(
+            self,
+            '发现程序更新',
+            f'发现新版本 v{release.version}，是否下载完整更新包？\n\n'
+            '更新包含程序功能、运行依赖和内置曲谱。安装时会保留本地曲谱与个人设置，'
+            '并在程序退出后自动替换、重新启动。',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self._updating = False
+            self.lbl_update.setText(f'发现程序 v{release.version}，已取消')
+            self._append_log(f'已取消程序更新 v{release.version}')
+            self._update_controls()
+            return
+        self.lbl_update.setText(f'正在下载程序 v{release.version}…')
+        self._append_log(f'开始下载完整程序更新包：{release.asset_name}')
+        threading.Thread(target=self._run_app_update_install, args=(release,), daemon=True).start()
+
+    def _run_app_update_install(self, release: ApplicationRelease):
+        def report(done: int, total: int, name: str):
+            self._bridge.update_progress.emit(done, total, name)
+
+        try:
+            prepared = ApplicationUpdater().prepare_update(
+                release,
+                Path(sys.executable).resolve().parent,
+                SCORES_DIR,
+                report,
+            )
         except Exception as exc:
             self._bridge.update_failed.emit(str(exc))
         else:
-            self._bridge.update_checked.emit(check)
+            self._bridge.app_update_ready.emit(prepared)
+
+    def _on_app_update_ready(self, prepared: PreparedUpdate):
+        if self._closing:
+            prepared.cleanup()
+            return
+        answer = QMessageBox.question(
+            self,
+            '安装程序更新',
+            '完整更新包已下载并通过 SHA-256 校验。是否立即安装？\n\n'
+            '程序将关闭并自动替换，随后重新启动。本地曲谱和个人设置会保留；'
+            '更新失败时会自动恢复原程序目录。',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            prepared.cleanup()
+            self._updating = False
+            self.lbl_update.setText('更新包已下载，已取消安装')
+            self._append_log('已取消安装程序更新，临时文件已清理')
+            self._update_controls()
+            return
+        try:
+            prepared.launch()
+        except Exception as exc:
+            prepared.cleanup()
+            self._on_update_failed(f'启动程序更新失败：{exc}')
+            return
+        self._settings.sync()
+        self._updating = False
+        self._closing = True
+        self.lbl_update.setText('更新包已就绪，正在退出并安装…')
+        self._append_log('正在退出程序，Windows 更新助手将替换文件并重新启动')
+        self._update_controls()
+        self.close()
 
     def _on_update_checked(self, check):
         if self._closing:
@@ -530,13 +743,18 @@ class MainWindow(QMainWindow):
             self._bridge.update_installed.emit(result)
 
     def _on_update_progress(self, done: int, total: int, name: str):
-        self.lbl_update.setText(f'正在下载并校验 {done}/{total}：{name}')
+        if name.endswith('.zip'):
+            self.lbl_update.setText(
+                f'正在下载并校验程序更新包：{done / 1048576:.1f}/{total / 1048576:.1f} MB')
+        else:
+            self.lbl_update.setText(f'正在下载并校验 {done}/{total}：{name}')
 
     def _on_update_installed(self, result):
         if self._closing:
             return
         self._updating = False
         self._score_cache.clear()
+        self._source_hashes.clear()
         count = len(result.installed)
         self.lbl_update.setText(f'曲库已更新（{count} 个文件）')
         self._append_log(f'曲库更新完成：{count} 个文件')
@@ -551,7 +769,7 @@ class MainWindow(QMainWindow):
             return
         self._updating = False
         self.lbl_update.setText('更新失败')
-        self._append_log(f'曲库更新失败：{message}')
+        self._append_log(f'更新失败：{message}')
         self._update_controls()
         QMessageBox.warning(self, '更新失败', message)
 
@@ -565,7 +783,11 @@ class MainWindow(QMainWindow):
         paths = [Path(self.list_scores.item(row).data(Qt.UserRole))
                  for row in range(self.list_scores.count())]
         stems = Counter(path.stem.casefold() for path in paths)
-        titles = [path.name if stems[path.stem.casefold()] > 1 else path.stem for path in paths]
+        titles = []
+        for path in paths:
+            badge = 'Git' if self._score_source(path) == 'git' else '本地'
+            title = path.name if stems[path.stem.casefold()] > 1 else path.stem
+            titles.append(f'[{badge}] {title}')
         self._mini.set_library(titles, self.list_scores.currentRow())
 
     def _select_mini_score(self, row: int):
@@ -598,6 +820,7 @@ class MainWindow(QMainWindow):
         self.lbl_progress.setText('就绪')
         self.track_progress.setValue(0)
         self._sync_mini_library()
+        self._restore_song_preferences()
         self._update_info()
 
     def _update_info(self):
@@ -612,67 +835,658 @@ class MainWindow(QMainWindow):
             return
         path = self._selected_path()
         if path is None:
-            self.lbl_info.setText('曲库为空，可添加或拖入 MIDI 和简谱 TXT')
+            self.lbl_info.setText(self._empty_library_text)
             return
         try:
             stat = path.stat()
+            signature = (stat.st_size, stat.st_mtime_ns)
+            cached_hash = self._source_hashes.get(path)
+            if cached_hash is not None and cached_hash[0] == signature:
+                source_hash = cached_hash[1]
+            else:
+                source_hash = sha256_file(path)
+                self._source_hashes[path] = (signature, source_hash)
         except OSError as exc:
             self.lbl_info.setText(f'无法读取曲谱：{exc}')
             return
-        key = (path, stat.st_mtime_ns, stat.st_size)
+        midi_file = is_midi_path(path)
+        if midi_file:
+            options = self._midi_options_for(path, source_hash)
+            algorithm = MIDI_PREPROCESS_VERSION
+            fingerprint = options.fingerprint
+        else:
+            options = None
+            algorithm = 'txt'
+            fingerprint = ''
+        self.chk_auto_fit.setText('自动八度适配音域' if midi_file else '自动移调适配音域')
+        key = (path, source_hash, algorithm, fingerprint)
         if key not in self._score_cache:
             self.lbl_info.setText('正在解析曲谱…')
-            if not self._score_loading:
+            self.lbl_midi_hint.setText('')
+            if not self._score_loading or self._score_request != key:
                 self._score_loading = True
-                threading.Thread(target=self._read_score, args=(key,), daemon=True).start()
+                self._score_request = key
+                threading.Thread(target=self._read_score, args=(key, options), daemon=True).start()
             return
         self._score_cache.move_to_end(key)
         score, error = self._score_cache[key]
         if error is not None:
             self.lbl_info.setText(f'无法解析：{error}')
+            self.lbl_midi_hint.setText('')
             return
         speed = self.slider_speed.value() / 100.0
         try:
             notes, applied, dropped = build_play_notes(
-                score.events, self.spin_transpose.value(), self.chk_auto_fit.isChecked(), speed=speed)
+                score.events,
+                0 if midi_file else self.spin_transpose.value(),
+                self.chk_auto_fit.isChecked(),
+                speed=speed,
+                octave_only=midi_file,
+            )
         except (ValueError, ArithmeticError) as exc:
             self.lbl_info.setText(f'无法解析：{exc}')
+            self.lbl_midi_hint.setText('')
             return
         self._plan = (score, notes, applied, dropped)
+        pitch_label = f'整体八度 {applied:+d} 半音' if midi_file else f'移调 {applied:+d} 半音'
         parts = [f'可演奏 {len(notes)}/{len(score.events)} 音',
-                 f'时长 {score.length / speed:.1f}s', f'移调 {applied:+d} 半音']
+                 f'时长 {score.length / speed:.1f}s', pitch_label]
         if dropped:
-            parts.append(f'过短跳过 {dropped}')
+            parts.append(f'跳过 {dropped}' + ('（过短或超范围）' if midi_file else '（过短）'))
+        analysis = score.midi_analysis
+        if analysis is not None:
+            summary = self._midi_summary(analysis)
+            if summary:
+                parts.append(summary)
+            self.lbl_midi_hint.setText(self._midi_hint(analysis))
+            self._notify_midi_confidence(analysis)
+        else:
+            self.lbl_midi_hint.setText('')
         self.lbl_info.setText(' · '.join(parts))
 
-    def _read_score(self, key):
+    def _read_score(self, key, options):
         try:
-            score, error = load_score(key[0]), None
+            score, error = load_score(
+                key[0], midi_options=options, cache_dir=self._midi_cache_dir,
+                source_sha256=key[1],
+            ), None
         except Exception as exc:
             score, error = None, str(exc)
         if not self._closing:
             self._bridge.score_read.emit(key, score, error)
 
     def _on_score_read(self, key, score, error):
-        self._score_loading = False
         if self._closing:
             return
         self._score_cache[key] = (score, error)
+        self._score_cache.move_to_end(key)
         if len(self._score_cache) > 8:
             self._score_cache.popitem(last=False)
+        if key == self._score_request:
+            self._score_request = None
+            self._score_loading = False
+        if error is not None:
+            self._source_hashes.pop(key[0], None)
         self._update_info()
+
+    def _song_preference_id(self, path: Path) -> str:
+        source = 'git' if path.name in self._managed_scores else 'local'
+        return f'{source}:{path.name}'
+
+    def _load_song_preferences(self) -> dict[str, dict[str, object]]:
+        raw = self._settings.value(_SONG_PREFERENCES_KEY, '')
+        if not isinstance(raw, str) or not raw:
+            return {}
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        if not isinstance(payload, dict) or payload.get('version') != 1:
+            return {}
+        songs = payload.get('songs')
+        if not isinstance(songs, dict):
+            return {}
+        preferences: dict[str, dict[str, object]] = {}
+        for song_id, values in songs.items():
+            if not isinstance(song_id, str) or not isinstance(values, dict):
+                continue
+            transpose = values.get('transpose', _DEFAULT_TRANSPOSE)
+            speed = values.get('speed_percent', _DEFAULT_SPEED_PERCENT)
+            if (type(transpose) is not int
+                    or not self.spin_transpose.minimum() <= transpose <= self.spin_transpose.maximum()):
+                transpose = _DEFAULT_TRANSPOSE
+            if (type(speed) is not int
+                    or not self.slider_speed.minimum() <= speed <= self.slider_speed.maximum()):
+                speed = _DEFAULT_SPEED_PERCENT
+            entry: dict[str, object] = {'transpose': transpose, 'speed_percent': speed}
+            midi_values = values.get('midi_preprocess')
+            if isinstance(midi_values, dict):
+                source_hash = midi_values.get('source_sha256')
+                if isinstance(source_hash, str) and len(source_hash) == 64:
+                    try:
+                        options = MidiPreprocessOptions.from_dict(midi_values)
+                    except ValueError:
+                        pass
+                    else:
+                        entry['midi_preprocess'] = {
+                            **options.to_dict(),
+                            'source_sha256': source_hash,
+                            'track_name': str(midi_values.get('track_name', '')),
+                        }
+            preferences[song_id] = entry
+        return preferences
+
+    def _restore_song_preferences(self):
+        path = self._selected_path()
+        preference = self._load_song_preferences().get(self._song_preference_id(path), {}) if path else {}
+        speed = preference.get('speed_percent', _DEFAULT_SPEED_PERCENT)
+        transpose = preference.get('transpose', _DEFAULT_TRANSPOSE)
+        with QSignalBlocker(self.slider_speed), QSignalBlocker(self.spin_transpose):
+            self.slider_speed.setValue(speed)
+            self.spin_transpose.setValue(transpose)
+        self.lbl_speed.setText(f'{speed}%')
+
+    def _save_song_preferences(self):
+        path = self._selected_path()
+        if path is None:
+            return
+        preferences = self._load_song_preferences()
+        entry = preferences.setdefault(self._song_preference_id(path), {})
+        entry.update({
+            'transpose': self.spin_transpose.value(),
+            'speed_percent': self.slider_speed.value(),
+        })
+        self._write_song_preferences(preferences)
+
+    def _write_song_preferences(self, preferences: dict[str, dict[str, object]]):
+        payload = {'version': 1, 'songs': preferences}
+        self._settings.setValue(
+            _SONG_PREFERENCES_KEY,
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+        )
+
+    def _midi_options_for(self, path: Path, source_hash: str) -> MidiPreprocessOptions:
+        preference = self._load_song_preferences().get(self._song_preference_id(path), {})
+        midi = preference.get('midi_preprocess')
+        if not isinstance(midi, dict) or midi.get('source_sha256') != source_hash:
+            return MidiPreprocessOptions()
+        return MidiPreprocessOptions.from_dict(midi)
+
+    def _save_midi_preference(self, options: MidiPreprocessOptions, source_hash: str, track_name: str = ''):
+        path = self._selected_path()
+        if path is None:
+            return
+        preferences = self._load_song_preferences()
+        entry = preferences.setdefault(self._song_preference_id(path), {
+            'transpose': self.spin_transpose.value(),
+            'speed_percent': self.slider_speed.value(),
+        })
+        entry['midi_preprocess'] = {
+            **options.to_dict(),
+            'source_sha256': source_hash,
+            'track_name': track_name,
+        }
+        self._write_song_preferences(preferences)
+
+    @staticmethod
+    def _midi_summary(analysis) -> str:
+        if analysis.selected is None:
+            return '旧版合并声部'
+        levels = {'high': '高', 'medium': '中', 'low': '低', 'manual': '手动'}
+        level = levels.get(analysis.confidence_level, '中')
+        selected = analysis.selected
+        parts = [f'声部 第{selected.track + 1}轨/通道{selected.channel + 1}']
+        if selected.track_name:
+            parts.append(selected.track_name)
+        parts.append(f'置信度{level}')
+        if analysis.repaired_short_notes:
+            parts.append(f'修复短音 {analysis.repaired_short_notes}')
+        if analysis.irreparable_short_notes:
+            parts.append(f'密集短音 {analysis.irreparable_short_notes}')
+        return ' · '.join(parts)
+
+    @staticmethod
+    def _midi_hint(analysis) -> str:
+        if analysis.confidence_level == 'legacy':
+            return '旧版模式会合并所有非打击乐声部；如声音杂乱，请改回自动识别或手动选声部。'
+        if analysis.confidence_level == 'low':
+            hint = '自动声部识别置信度较低，建议打开「MIDI 声部」确认旋律。'
+        elif analysis.confidence_level == 'medium':
+            hint = '已自动选择旋律候选，如有疑问可打开「MIDI 声部」调整。'
+        elif analysis.confidence_level == 'manual':
+            hint = '手动声部按当前文件内容保存；文件变化后会自动重新识别。'
+        else:
+            hint = ''
+        hint += ' MIDI 保持原始音级，仅做整体八度摆位；超范围音符会跳过，不逐音折返。'
+        if analysis.irreparable_short_notes:
+            hint += f' 有 {analysis.irreparable_short_notes} 个短音因下一音过密无法延长。'
+        return hint.strip()
+
+    def _notify_midi_confidence(self, analysis):
+        if analysis.options.mode != 'auto' or analysis.confidence_level != 'low':
+            return
+        if analysis.source_sha256 in self._low_confidence_notified:
+            return
+        self._low_confidence_notified.add(analysis.source_sha256)
+        self._append_log(f'《{analysis.name}》自动声部识别置信度较低，可点击「MIDI 声部」手动确认')
 
     def _on_speed_changed(self, value: int):
         self.lbl_speed.setText(f'{value}%')
+        self._save_song_preferences()
         self._update_info()
+
+    def _on_transpose_changed(self, _value: int):
+        self._save_song_preferences()
+        self._update_info()
+
+    def _current_midi_analysis(self):
+        if self._plan is None:
+            return None
+        return self._plan[0].midi_analysis
+
+    def _open_midi_voices(self):
+        analysis = self._current_midi_analysis()
+        if analysis is None or self._closing or self._updating:
+            return
+        dialog = QDialog(self)
+        dialog.setObjectName('midiVoicesDialog')
+        dialog.setWindowTitle(f'MIDI 声部 · {analysis.name}')
+        dialog.resize(840, 430)
+        layout = QVBoxLayout(dialog)
+        layout.setSpacing(10)
+        info = QLabel('')
+        info.setObjectName('hint')
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        table = QTableWidget(len(analysis.candidates), 9)
+        table.setObjectName('midiCandidateTable')
+        table.setHorizontalHeaderLabels(('轨道', '通道', '名称', '乐器', '音符', '起音', '音域', '最大复调', '评分'))
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        for row, candidate in enumerate(analysis.candidates):
+            values = (
+                str(candidate.track + 1), str(candidate.channel + 1),
+                candidate.track_name or '-', candidate.instrument, str(candidate.note_count),
+                str(candidate.onset_count), f'{candidate.pitch_low}–{candidate.pitch_high}',
+                str(candidate.max_polyphony), f'{candidate.score:.1f}',
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column in (0, 1, 4, 5, 6, 7, 8):
+                    item.setTextAlignment(Qt.AlignCenter)
+                table.setItem(row, column, item)
+            if analysis.selected is not None and (
+                candidate.track == analysis.selected.track and candidate.channel == analysis.selected.channel
+            ):
+                table.selectRow(row)
+        if analysis.selected is None and analysis.candidates:
+            table.selectRow(0)
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table, 1)
+        levels = {'high': '高', 'medium': '中', 'low': '低', 'manual': '手动', 'legacy': '旧版'}
+        level = levels.get(analysis.confidence_level, '中')
+        if analysis.selected is None:
+            current = '旧版合并所有非打击乐声部'
+        else:
+            current = f'第{analysis.selected.track + 1}轨 / 通道{analysis.selected.channel + 1}'
+        info.setText(
+            f'当前：{current} · 置信度{level} {analysis.confidence:.0%} · '
+            f'候选分差 {analysis.score_margin:.1%}。轨道编号从 1 开始，通道 10 为打击乐并已排除。'
+        )
+        options_row = QHBoxLayout()
+        options_row.addWidget(QLabel('短音处理'))
+        strategy = QComboBox()
+        strategy.setObjectName('midiShortNoteStrategy')
+        strategy.addItem('自动修复可延长的短音', 'repair')
+        strategy.addItem('保留原始短音', 'keep')
+        strategy.setCurrentIndex(0 if analysis.options.short_note_strategy == 'repair' else 1)
+        options_row.addWidget(strategy)
+        options_row.addStretch(1)
+        layout.addLayout(options_row)
+        buttons = QHBoxLayout()
+        auto_button = QPushButton('恢复自动识别')
+        auto_button.setObjectName('midiAuto')
+        use_button = QPushButton('使用所选声部')
+        use_button.setObjectName('midiUseSelected')
+        legacy_button = QPushButton('旧版合并')
+        legacy_button.setObjectName('midiLegacy')
+        close_button = QPushButton('关闭')
+        close_button.setObjectName('midiClose')
+        for button in (auto_button, use_button, legacy_button, close_button):
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+
+        def use_selected():
+            row = table.currentRow()
+            if not 0 <= row < len(analysis.candidates):
+                return
+            candidate = analysis.candidates[row]
+            options = MidiPreprocessOptions(
+                mode='manual', track=candidate.track, channel=candidate.channel,
+                short_note_strategy=strategy.currentData(),
+            )
+            self._apply_midi_options(options, candidate.track_name, dialog)
+
+        auto_button.clicked.connect(lambda: self._apply_midi_options(
+            MidiPreprocessOptions(mode='auto', short_note_strategy=strategy.currentData()), '', dialog,
+        ))
+        use_button.clicked.connect(use_selected)
+        legacy_button.clicked.connect(lambda: self._apply_midi_options(
+            MidiPreprocessOptions(mode='legacy', short_note_strategy=strategy.currentData()), '', dialog,
+        ))
+        close_button.clicked.connect(dialog.reject)
+        dialog.exec()
+
+    def _apply_midi_options(self, options: MidiPreprocessOptions, track_name: str = '', dialog=None):
+        analysis = self._current_midi_analysis()
+        if analysis is None:
+            if dialog is not None:
+                dialog.reject()
+            return
+        path = self._selected_path()
+        self._save_midi_preference(options, analysis.source_sha256, track_name)
+        self._low_confidence_notified.discard(analysis.source_sha256)
+        if path is not None:
+            for key in list(self._score_cache):
+                if key[0] == path:
+                    del self._score_cache[key]
+        mode_names = {'auto': '自动识别', 'manual': '手动声部', 'legacy': '旧版合并'}
+        self._append_log(f'《{analysis.name}》MIDI 处理已切换为{mode_names[options.mode]}')
+        if dialog is not None:
+            dialog.accept()
+        self._update_info()
+
+    @staticmethod
+    def _midi_timing_summary(events) -> str:
+        if not events:
+            return '没有可分析的音符'
+        ordered = sorted(events, key=lambda event: event.start)
+        durations = [event.duration for event in ordered]
+        intervals = [later.start - earlier.start for earlier, later in zip(ordered, ordered[1:])
+                     if later.start > earlier.start + 1e-6]
+        parts = [f'时值中位 {median(durations):.3f}s', f'最短时值 {min(durations):.3f}s']
+        if intervals:
+            parts.extend((f'起音间隔中位 {median(intervals):.3f}s',
+                          f'最短起音间隔 {min(intervals):.3f}s'))
+        return ' · '.join(parts)
+
+    @staticmethod
+    def _midi_octave_preview(analysis, shift: int | None) -> tuple[str, bool]:
+        pitches = [event.pitch for event in analysis.events]
+        if not pitches:
+            return '没有可导出的音符', False
+        automatic = shift is None
+        if automatic:
+            fit = fit_octave(pitches)
+            shift = fit.shift
+            playable = fit.playable
+            source_low, source_high = fit.source_low, fit.source_high
+            target_low, target_high = fit.target_low, fit.target_high
+        else:
+            targets = [pitch + shift for pitch in pitches]
+            playable = sum(RANGE_LOW <= pitch <= RANGE_HIGH for pitch in targets)
+            in_range = [pitch for pitch in targets if RANGE_LOW <= pitch <= RANGE_HIGH]
+            source_low, source_high = min(pitches), max(pitches)
+            target_low = min(in_range) if in_range else 0
+            target_high = max(in_range) if in_range else 0
+        target_range = f'{target_low}–{target_high}' if playable else '无'
+        mode = '自动选择' if automatic else '手动选择'
+        return (
+            f'{mode} {shift:+d} 半音 · 原音域 {source_low}–{source_high} → '
+            f'目标音域 {target_range} · 可演奏 {playable}/{len(pitches)} · '
+            f'超范围跳过 {len(pitches) - playable}',
+            playable > 0,
+        )
+
+    def _open_midi_adapt(self):
+        analysis = self._current_midi_analysis()
+        source = self._selected_path()
+        if analysis is None or source is None or self._closing or self._updating or self._midi_exporting:
+            return
+        dialog = QDialog(self)
+        dialog.setObjectName('midiAdaptDialog')
+        dialog.setWindowTitle(f'MIDI 适配/导出 · {analysis.name}')
+        dialog.resize(900, 560)
+        layout = QVBoxLayout(dialog)
+        layout.setSpacing(10)
+
+        summary = QLabel('')
+        summary.setObjectName('hint')
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        selected = analysis.selected
+        if selected is None:
+            current = '旧版合并声部'
+        else:
+            current = (f'第{selected.track + 1}轨 / 通道{selected.channel + 1} / '
+                       f'{selected.track_name or "未命名"} / {selected.instrument}')
+        low_bpm, high_bpm = analysis.bpm_range
+        bpm = f'{low_bpm:g} BPM' if low_bpm == high_bpm else f'{low_bpm:g}–{high_bpm:g} BPM'
+        if analysis.is_smpte:
+            bpm += '（仅元数据）'
+        time_signatures = ' / '.join(dict.fromkeys(
+            f'{numerator}/{denominator}'
+            for _tick, numerator, denominator, _clocks, _thirty_seconds in analysis.time_signatures
+        )) or '未标注'
+        keys = ' / '.join(dict.fromkeys(key for _tick, key in analysis.key_signatures)) or '未标注'
+        summary.setText(
+            f'当前声部：{current} · 总音符 {analysis.total_note_count} · '
+            f'最大复调 {analysis.max_polyphony} · 时长 {analysis.length:.2f}s · '
+            f'{analysis.time_division_label} · {bpm}（tempo 事件 {len(analysis.tempo_changes)}） · '
+            f'拍号 {time_signatures} · 调号 {keys}\n'
+            f'{self._midi_timing_summary(analysis.events)}'
+        )
+
+        table = QTableWidget(len(analysis.candidates), 9)
+        table.setObjectName('midiAdaptCandidateTable')
+        table.setHorizontalHeaderLabels(('轨道', '通道', '名称', '乐器', '音符', '起音', '音域', '最大复调', '评分'))
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        for row, candidate in enumerate(analysis.candidates):
+            values = (
+                str(candidate.track + 1), str(candidate.channel + 1),
+                candidate.track_name or '-', candidate.instrument, str(candidate.note_count),
+                str(candidate.onset_count), f'{candidate.pitch_low}–{candidate.pitch_high}',
+                str(candidate.max_polyphony), f'{candidate.score:.1f}',
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column in (0, 1, 4, 5, 6, 7, 8):
+                    item.setTextAlignment(Qt.AlignCenter)
+                table.setItem(row, column, item)
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table, 1)
+
+        explanation = QLabel(
+            'MIDI 音高就是实际音高：不转 C 大调，不逐音折返。'
+            f'仅整体选择 0 / ±12 / ±24 半音，映射到 {RANGE_LOW}–{RANGE_HIGH} 的可演奏音域。'
+            '导出保留 tempo、拍号、调号、起音、时值和休止；原始文件始终只读。'
+        )
+        explanation.setObjectName('hint')
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+
+        octave_row = QHBoxLayout()
+        octave_row.addWidget(QLabel('整体八度摆位'))
+        octave = QComboBox()
+        octave.setObjectName('midiOctaveShift')
+        octave.addItem('自动（推荐）', None)
+        for shift in OCTAVE_SHIFTS:
+            octave.addItem(f'{shift:+d} 半音' if shift else '0 半音（原始八度）', shift)
+        octave_row.addWidget(octave)
+        octave_row.addStretch(1)
+        layout.addLayout(octave_row)
+        preview = QLabel('')
+        preview.setObjectName('midiAdaptPreview')
+        preview.setWordWrap(True)
+        layout.addWidget(preview)
+
+        buttons = QHBoxLayout()
+        export_button = QPushButton('导出单音 MIDI…')
+        export_button.setObjectName('midiExport')
+        close_button = QPushButton('关闭')
+        close_button.setObjectName('midiAdaptClose')
+        buttons.addStretch(1)
+        buttons.addWidget(export_button)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+
+        def update_preview():
+            text, playable = self._midi_octave_preview(analysis, octave.currentData())
+            preview.setText(text)
+            export_button.setEnabled(playable and not self._midi_exporting)
+
+        def export_selected():
+            if self._midi_exporting:
+                return
+            documents = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+            initial = Path(documents or Path.home()) / f'{source.stem}_harmonica.mid'
+            chosen, _filter = QFileDialog.getSaveFileName(
+                dialog, '导出单音 MIDI', str(initial), 'MIDI 文件 (*.mid)',
+            )
+            if not chosen:
+                return
+            destination = Path(chosen)
+            try:
+                resolved = destination.resolve()
+                if resolved == source.resolve():
+                    raise ValueError('导出路径不能覆盖原始 MIDI 文件')
+                if resolved.is_relative_to(SCORES_DIR.resolve()):
+                    raise ValueError('请导出到曲库目录之外，避免把衍生 MIDI 混入 scores/')
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(dialog, '无法导出', str(exc))
+                return
+            self._midi_exporting = True
+            export_button.setEnabled(False)
+            preview.setText('正在后台导出单音 MIDI…')
+            self._append_log(f'开始导出《{analysis.name}》单音 MIDI：{destination.name}')
+            self._update_controls()
+            threading.Thread(
+                target=self._run_midi_export,
+                args=(source, destination, analysis, octave.currentData()),
+                daemon=True,
+            ).start()
+
+        octave.currentIndexChanged.connect(lambda *_: update_preview())
+        export_button.clicked.connect(export_selected)
+        close_button.clicked.connect(dialog.reject)
+        update_preview()
+        dialog.exec()
+
+    def _run_midi_export(self, source, destination, analysis, octave_shift):
+        try:
+            result = export_harmonica_midi(
+                source, destination, analysis=analysis, octave_shift=octave_shift, overwrite=True,
+            )
+            error = None
+        except Exception as exc:
+            result, error = None, str(exc)
+        if not self._closing:
+            self._bridge.midi_exported.emit(result, error)
+
+    def _on_midi_exported(self, result: MidiExportResult | None, error: str | None):
+        self._midi_exporting = False
+        self._update_controls()
+        if self._closing:
+            return
+        dialog = self.findChild(QDialog, 'midiAdaptDialog')
+        export_button = dialog.findChild(QPushButton, 'midiExport') if dialog is not None else None
+        if export_button is not None:
+            octave = dialog.findChild(QComboBox, 'midiOctaveShift')
+            preview = dialog.findChild(QLabel, 'midiAdaptPreview')
+            analysis = self._current_midi_analysis()
+            if analysis is not None and octave is not None and preview is not None:
+                text, playable = self._midi_octave_preview(analysis, octave.currentData())
+                preview.setText(text)
+                export_button.setEnabled(playable)
+            else:
+                export_button.setEnabled(False)
+        if error is not None or result is None:
+            message = error or '未知导出错误'
+            self._append_log(f'MIDI 导出失败：{message}')
+            QMessageBox.warning(self, 'MIDI 导出失败', message)
+            return
+        self._append_log(
+            f'MIDI 导出完成：{result.path.name} · {result.exported_notes} 音 · '
+            f'八度 {result.octave_shift:+d} · 跳过 {result.dropped_notes}'
+        )
+        QMessageBox.information(
+            self, 'MIDI 导出完成',
+            f'已生成单轨、单音 MIDI：\n{result.path}\n\n'
+            f'八度摆位 {result.octave_shift:+d} 半音，导出 {result.exported_notes} 音，'
+            f'跳过 {result.dropped_notes} 个超范围音符。原始文件未修改。',
+        )
+
+    def _show_library_menu(self, position):
+        menu = QMenu(self)
+        add_action = menu.addAction('新增歌曲…')
+        delete_action = menu.addAction('删除曲目…')
+        delete_action.setEnabled(self.btn_delete.isEnabled())
+        menu.addSeparator()
+        refresh_action = menu.addAction('刷新曲库')
+        chosen = menu.exec(self.list_scores.viewport().mapToGlobal(position))
+        if chosen == add_action:
+            self._add_score()
+        elif chosen == delete_action:
+            self._delete_selected_score()
+        elif chosen == refresh_action:
+            self._refresh_scores()
+
+    def _delete_selected_score(self):
+        if (self._closing or self._updating or self._midi_exporting or self._score_loading
+                or self._state in _ACTIVE_STATES or self._pending_mini_score is not None
+                or (self._player and self._player.active)):
+            return
+        path = self._selected_path()
+        if path is None:
+            return
+        item = self.list_scores.currentItem()
+        source = item.data(_SCORE_SOURCE_ROLE) if item is not None else self._score_source(path)
+        if source == 'git':
+            warning = '这是 Git 内置曲目。删除后下次检查更新时可能会重新下载。'
+        else:
+            warning = '这是本地曲目。删除后不会从网络恢复。'
+        answer = QMessageBox.question(
+            self,
+            '删除曲目',
+            f'确定删除《{path.stem}》吗？\n\n{warning}\n此操作无法撤销。\n\n文件：\n{path}',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            if path.parent.resolve() != SCORES_DIR.resolve() or not path.is_file():
+                raise OSError('文件已不存在或不在曲库目录中')
+            path.unlink()
+        except OSError as exc:
+            self._append_log(f'删除曲目失败：{path.name}：{exc}')
+            QMessageBox.warning(self, '删除失败', f'无法删除曲目：\n{path}\n\n{exc}')
+            return
+
+        for key in list(self._score_cache):
+            if key[0] == path:
+                del self._score_cache[key]
+        self._source_hashes.pop(path, None)
+        if self._pending_mini_score == path:
+            self._pending_mini_score = None
+        self._plan = None
+        self._refresh_scores()
+        self.lbl_update.setText(f'已删除{self._source_name(source)}曲目：{path.name}')
+        self._append_log(f'已删除{self._source_name(source)}曲目：{path.name}')
 
     def _add_score(self):
         paths, _ = QFileDialog.getOpenFileNames(
-            self, '选择曲谱', '', '曲谱文件 (*.mid *.midi *.txt)')
+            self, '新增歌曲', '', '歌曲文件 (*.mid *.midi *.mdi *.rmi *.txt)')
         self._import_scores([Path(path) for path in paths])
 
     def _import_scores(self, paths: list[Path]):
-        if not paths or self._closing or self._updating or self._state in _ACTIVE_STATES:
+        if (not paths or self._closing or self._updating or self._midi_exporting
+                or self._state in _ACTIVE_STATES or (self._player and self._player.active)):
             return
         try:
             SCORES_DIR.mkdir(parents=True, exist_ok=True)
@@ -680,33 +1494,101 @@ class MainWindow(QMainWindow):
             self._append_log(f'无法创建曲库目录：{exc}')
             return
         selected = None
+        midi_paths: list[Path] = []
         for src in paths:
             if src.suffix.lower() not in _SCORE_SUFFIXES or not src.is_file():
                 continue
             dest = SCORES_DIR / src.name
+            created = False
             try:
                 if src.resolve() == dest.resolve():
                     selected = dest
-                    continue
-                if dest.exists():
-                    self._append_log(f'曲库中已存在同名文件：{dest.name}，未覆盖')
                 else:
-                    shutil.copy2(src, dest)
-                    self._append_log(f'已添加曲谱：{dest.name}')
-                selected = dest
+                    with src.open('rb') as source:
+                        try:
+                            target = dest.open('xb')
+                        except FileExistsError:
+                            self._append_log(f'曲库中已存在同名文件：{dest.name}，未覆盖')
+                            selected = dest
+                        else:
+                            created = True
+                            with target:
+                                shutil.copyfileobj(source, target)
+                    if created:
+                        shutil.copystat(src, dest)
+                        self._append_log(f'已添加曲谱：{dest.name}')
+                        selected = dest
+                if is_midi_path(dest):
+                    midi_paths.append(dest)
             except OSError as exc:
+                if created:
+                    try:
+                        dest.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 self._append_log(f'添加曲谱失败：{exc}')
         if selected is not None:
+            with QSignalBlocker(self.combo_score_source), QSignalBlocker(self.edit_score_search):
+                self.combo_score_source.setCurrentIndex(0)
+                self.edit_score_search.clear()
             self._refresh_scores(selected)
+        self._queue_midi_preprocess(midi_paths)
+
+    def _queue_midi_preprocess(self, paths: list[Path]):
+        if not paths or self._closing:
+            return
+        for path in paths:
+            self._preprocess_queue.put(path)
+        if self._preprocess_worker is None or not self._preprocess_worker.is_alive():
+            self._preprocess_worker = threading.Thread(
+                target=self._preprocess_imported_scores, daemon=True,
+            )
+            self._preprocess_worker.start()
+
+    def _preprocess_imported_scores(self):
+        while True:
+            path = self._preprocess_queue.get()
+            try:
+                if path is None:
+                    return
+                if self._closing:
+                    continue
+                try:
+                    analysis = preprocess_midi(path, cache_dir=self._midi_cache_dir)
+                    error = None
+                except Exception as exc:
+                    analysis, error = None, str(exc)
+                if not self._closing:
+                    self._bridge.midi_preprocessed.emit(path, analysis, error)
+            finally:
+                self._preprocess_queue.task_done()
+
+    def _on_midi_preprocessed(self, path, analysis, error):
+        if self._closing:
+            return
+        for key in list(self._score_cache):
+            if key[0] == path:
+                del self._score_cache[key]
+        if error is not None:
+            self._append_log(f'MIDI 预处理失败：{path.name}：{error}')
+        else:
+            summary = self._midi_summary(analysis)
+            self._append_log(f'MIDI 预处理完成：{path.name} · {summary}')
+        if self._selected_path() == path:
+            self._update_info()
 
     def dragEnterEvent(self, event):
-        if not self._closing and not self._updating and self._state not in _ACTIVE_STATES:
+        if (not self._closing and not self._updating and not self._midi_exporting
+                and self._state not in _ACTIVE_STATES
+                and not (self._player and self._player.active)):
             if any(url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in _SCORE_SUFFIXES
                    for url in event.mimeData().urls()):
                 event.acceptProposedAction()
 
     def dropEvent(self, event):
-        if not self._closing and not self._updating and self._state not in _ACTIVE_STATES:
+        if (not self._closing and not self._updating and not self._midi_exporting
+                and self._state not in _ACTIVE_STATES
+                and not (self._player and self._player.active)):
             self._import_scores([Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()])
             event.acceptProposedAction()
 
@@ -812,15 +1694,24 @@ class MainWindow(QMainWindow):
     def _update_controls(self):
         active = self._state in _ACTIVE_STATES or (self._player is not None and self._player.active)
         configurable = (not active and not self._closing and not self._updating
-                        and self._pending_mini_score is None)
+                        and not self._midi_exporting and self._pending_mini_score is None)
         self.btn_play.setEnabled(configurable and self._plan is not None and bool(self._plan[1]))
         self.btn_stop.setEnabled(active and not self._closing)
         self.btn_pause.setEnabled(not self._closing and self._state in ('playing', 'waiting_game', 'paused'))
-        for widget in (self.list_scores, self.btn_add, self.btn_refresh, self.btn_update,
-                       self.slider_speed, self.spin_transpose, self.chk_auto_fit, self.chk_loop,
+        for widget in (self.list_scores, self.btn_add, self.btn_delete, self.btn_refresh, self.btn_update,
+                       self.edit_score_search, self.combo_score_source,
+                       self.slider_speed, self.chk_auto_fit, self.chk_loop,
                        self.chk_foreground, self.edit_process):
             widget.setEnabled(configurable)
+        selected_path = self._selected_path()
+        self.btn_delete.setEnabled(configurable and selected_path is not None and not self._score_loading)
+        self.spin_transpose.setEnabled(configurable and not (
+            selected_path is not None and is_midi_path(selected_path)
+        ))
         self.chk_dry.setEnabled(configurable and sys.platform == 'win32')
+        has_midi = self._current_midi_analysis() is not None
+        self.btn_midi.setEnabled(configurable and has_midi)
+        self.btn_midi_adapt.setEnabled(configurable and has_midi)
         self.btn_mini.setEnabled(not self._closing and not self._updating)
         self.slider_mini_opacity.setEnabled(not self._closing)
         self._update_mini()
@@ -894,7 +1785,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._updating:
-            self._append_log('曲库更新尚未结束，请稍候再关闭程序')
+            self._append_log('更新尚未结束，请稍候再关闭程序')
+            event.ignore()
+            return
+        if self._midi_exporting:
+            self._append_log('MIDI 导出尚未结束，请稍候再关闭程序')
             event.ignore()
             return
         if not self._closing:
@@ -908,6 +1803,7 @@ class MainWindow(QMainWindow):
             return
         self._save_mini_position()
         self._mini.hide()
+        self._preprocess_queue.put(None)
         self._settings.sync()
         self._hotkeys.stop()
         super().closeEvent(event)

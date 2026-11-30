@@ -9,7 +9,8 @@ from urllib.error import URLError
 import mido
 
 from core.mapping import build_play_notes, to_action
-from core.score import ScoreEvent, load_midi, load_score, load_txt
+from core.midi_preprocess import MidiPreprocessOptions
+from core.score import SCORE_SUFFIXES, ScoreEvent, load_midi, load_score, load_txt
 from core.updater import RemoteScore, ScoreUpdater, UpdateError, git_blob_sha
 
 
@@ -81,7 +82,9 @@ class ScoreTests(unittest.TestCase):
         second.append(mido.Message('note_on', channel=0, note=60, time=160))
         second.append(mido.Message('note_on', channel=0, note=60, velocity=0, time=320))
 
-        score = self.load_midi_file(midi)
+        path = self.directory / 'example.mid'
+        midi.save(path)
+        score = load_midi(path, options=MidiPreprocessOptions(mode='legacy'))
         self.assertEqual(len(score.events), 2)
         self.assertAlmostEqual(score.events[0].duration, 0.14)
         self.assertAlmostEqual(score.events[1].start, 0.08)
@@ -101,7 +104,9 @@ class ScoreTests(unittest.TestCase):
             mido.Message('note_off', note=72, time=100),
             mido.Message('note_off', note=60, time=500),
         ))
-        score = self.load_midi_file(midi)
+        path = self.directory / 'example.mid'
+        midi.save(path)
+        score = load_midi(path, options=MidiPreprocessOptions(mode='legacy'))
         for speed, pitch in ((1.0, 60), (0.5, 72)):
             with self.subTest(speed=speed):
                 notes, _, dropped = build_play_notes(score.events, speed=speed)
@@ -137,6 +142,25 @@ class PlaybackPlanTests(unittest.TestCase):
         self.assertEqual(dropped, 0)
         self.assertEqual(len(notes), 2)
 
+    def test_short_note_is_extended_for_fast_playback_when_space_remains(self):
+        events = [ScoreEvent(60, 0, 0.06), ScoreEvent(62, 0.2, 0.2)]
+        notes, _, dropped = build_play_notes(events, speed=2)
+        self.assertEqual(dropped, 0)
+        self.assertAlmostEqual(notes[0].duration, 0.104)
+        self.assertAlmostEqual(notes[1].duration, 0.2)
+
+    def test_minimum_attack_can_use_the_tail_gap_as_margin(self):
+        notes, _, dropped = build_play_notes([ScoreEvent(60, 0, 0.06)])
+        self.assertEqual(dropped, 0)
+        self.assertEqual(len(notes), 1)
+        self.assertAlmostEqual(notes[0].duration, 0.06)
+
+    def test_short_note_without_space_is_still_dropped(self):
+        events = [ScoreEvent(60, 0, 0.06), ScoreEvent(62, 0.08, 0.08)]
+        notes, _, dropped = build_play_notes(events, speed=2)
+        self.assertEqual(notes, [])
+        self.assertEqual(dropped, 2)
+
     def test_auto_fit_accounts_for_manual_offset(self):
         events = [ScoreEvent(48, 0, 0.5), ScoreEvent(85, 0.5, 0.5)]
         _, corrected, _ = build_play_notes(events, transpose=12)
@@ -164,7 +188,7 @@ class ScoreUpdaterTests(unittest.TestCase):
         scores = Path(__file__).resolve().parents[1] / 'scores'
         manifest = json.loads((scores / '.git-scores.json').read_text(encoding='utf-8'))
         actual = {path.name for path in scores.iterdir()
-                  if path.suffix.lower() in ('.mid', '.midi', '.txt')}
+                  if path.suffix.lower() in SCORE_SUFFIXES}
         self.assertEqual(manifest['version'], 1)
         self.assertEqual(set(manifest['scores']), actual)
 
@@ -272,7 +296,7 @@ class ScoreUpdaterTests(unittest.TestCase):
         first_new = b'TITLE=first\nBPM=60\n1 2\n'
         second_new = b'TITLE=second\nBPM=60\n3 4\n'
         (self.scores_dir / 'first.txt').write_bytes(first_old)
-        self.write_manifest(['first.txt'])
+        self.write_manifest(['first.txt', 'second.txt'])
         updates = (
             self.remote('first.txt', first_new),
             self.remote('second.txt', second_new),
@@ -292,7 +316,7 @@ class ScoreUpdaterTests(unittest.TestCase):
         self.assertEqual((self.scores_dir / 'first.txt').read_bytes(), first_old)
         self.assertFalse((self.scores_dir / 'second.txt').exists())
         manifest = json.loads((self.scores_dir / '.git-scores.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['scores'], ['first.txt'])
+        self.assertEqual(manifest['scores'], ['first.txt', 'second.txt'])
 
     def test_local_same_name_is_reported_and_never_overwritten(self):
         local_data = b'TITLE=local version\nBPM=60\n5 6\n'
@@ -316,6 +340,29 @@ class ScoreUpdaterTests(unittest.TestCase):
 
         manifest = json.loads((self.scores_dir / '.git-scores.json').read_text(encoding='utf-8'))
         self.assertEqual(manifest['scores'], ['new.txt'])
+
+    def test_same_name_added_during_download_aborts_install(self):
+        managed = self.scores_dir / 'managed.txt'
+        local = self.scores_dir / 'shared.txt'
+        old_data = b'TITLE=managed\n1\n'
+        local_data = b'TITLE=local\n5 6\n'
+        new_data = b'TITLE=remote\n2 3\n'
+        managed.write_bytes(old_data)
+        self.write_manifest(['managed.txt'])
+        updates = tuple(self.remote(name, new_data) for name in ('managed.txt', 'shared.txt'))
+
+        def download(update):
+            if update.name == local.name:
+                local.write_bytes(local_data)
+            return new_data
+
+        with patch.object(self.updater, '_download', side_effect=download):
+            with self.assertRaisesRegex(UpdateError, '本地同名曲谱 shared.txt 已保留'):
+                self.updater.install_updates(updates)
+
+        self.assertEqual(managed.read_bytes(), old_data)
+        self.assertEqual(local.read_bytes(), local_data)
+        self.assertEqual(self.updater._load_managed_scores(), {'managed.txt'})
 
     def test_corrupt_manifest_stops_update_before_download(self):
         original = b'TITLE=local\nBPM=60\n1 2\n'

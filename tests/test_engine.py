@@ -176,6 +176,12 @@ class PlayerTest(unittest.TestCase):
         self.assertEqual(self.pressed_keys(), [(0.112, 1), (0.212, 2)])
         self.assertIn('已跳过 1 个可用演奏时间不足的音符', self.logs)
 
+    def test_short_note_uses_tail_gap_as_input_margin(self):
+        self.create_player()
+        self.play([PlayNote(0, 0.06, 0)])
+        self.assertEqual(self.pressed_keys(), [(0.012, 0)])
+        self.assertFalse(any('已跳过' in log for log in self.logs))
+
     def test_finish_waits_for_trailing_rest_at_selected_speed(self):
         self.create_player()
         self.play([PlayNote(0, 0.16, 0)], speed=2, score_length=0.4)
