@@ -121,6 +121,43 @@ class MidiAdaptTests(unittest.TestCase):
         self.assertTrue(round_trip.is_smpte)
         self.assertAlmostEqual(round_trip.events[0].duration, 0.08)
 
+    def test_export_preserves_rest_at_dropped_note_onset(self):
+        for division in (480, -6360):
+            with self.subTest(division=division):
+                midi = mido.MidiFile(type=0, ticks_per_beat=division)
+                track = midi.add_track()
+                track.extend((
+                    mido.Message('note_on', note=60, velocity=90, time=0),
+                    mido.Message('note_on', note=127, velocity=90, time=480),
+                    mido.Message('note_off', note=60, velocity=0, time=480),
+                    mido.Message('note_off', note=127, velocity=0, time=0),
+                    mido.Message('note_on', note=62, velocity=90, time=0),
+                    mido.Message('note_off', note=62, velocity=0, time=480),
+                    mido.MetaMessage('end_of_track', time=240),
+                ))
+                source = self.save(midi, f'dropped-onset-{division}.mid')
+                destination = self.directory / f'dropped-onset-{division}-export.mid'
+
+                result = export_harmonica_midi(
+                    source, destination,
+                    options=MidiPreprocessOptions(short_note_strategy='keep'),
+                )
+
+                self.assertEqual((result.exported_notes, result.dropped_notes), (2, 1))
+                exported = mido.MidiFile(destination)
+                tick = 0
+                absolute = []
+                for message in exported.tracks[0]:
+                    tick += message.time
+                    if message.type in ('note_on', 'note_off'):
+                        absolute.append((tick, message.type, message.note))
+                self.assertEqual(absolute, [
+                    (0, 'note_on', 60),
+                    (480, 'note_off', 60),
+                    (960, 'note_on', 62),
+                    (1440, 'note_off', 62),
+                ])
+
     def test_manual_octave_shift_and_source_hash_check(self):
         source = self.save(self.make_midi((72, 74)))
         analysis = preprocess_midi(source, options=MidiPreprocessOptions(mode='auto'))

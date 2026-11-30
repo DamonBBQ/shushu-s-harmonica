@@ -100,19 +100,20 @@ def export_harmonica_midi(
 
 def _select_export_events(
     events: Sequence[MidiNoteEvent], shift: int,
-) -> list[tuple[MidiNoteEvent, int]]:
+) -> list[tuple[MidiNoteEvent, int, int | None]]:
+    ordered = sorted(events, key=lambda event: (event.start_tick, event.start, event.pitch))
     selected = []
-    for event in events:
+    for index, event in enumerate(ordered):
         pitch = event.pitch + shift
         if RANGE_LOW <= pitch <= RANGE_HIGH and event.duration > 0:
-            selected.append((event, pitch))
-    selected.sort(key=lambda item: (item[0].start_tick, item[0].start, item[0].pitch))
+            next_start = ordered[index + 1].start_tick if index + 1 < len(ordered) else None
+            selected.append((event, pitch, next_start))
     return selected
 
 
 def _absolute_messages(
     analysis: MidiAnalysisResult,
-    events: Sequence[tuple[MidiNoteEvent, int]],
+    events: Sequence[tuple[MidiNoteEvent, int, int | None]],
     shift: int,
 ) -> list[tuple[int, int, int, mido.Message]]:
     messages: list[tuple[int, int, int, mido.Message]] = [
@@ -137,9 +138,8 @@ def _absolute_messages(
         order += 1
 
     tempo_map = _tempo_map(analysis.tempo_changes)
-    for index, (event, pitch) in enumerate(events):
+    for event, pitch, next_start in events:
         start_tick = event.start_tick
-        next_start = events[index + 1][0].start_tick if index + 1 < len(events) else None
         if event.end_tick is not None and event.end_tick >= start_tick:
             end_tick = event.end_tick
         else:
