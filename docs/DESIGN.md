@@ -121,10 +121,11 @@ BPM=100
 
 - 更新源固定为 GitHub 仓库 `DamonBBQ/shushu-s-harmonica` 的 `main` 分支 `scores/` 目录，通过 HTTPS Contents API 获取文件名、大小和 Git blob SHA。
 - `scores/.git-scores.json` 是曲目归属清单。只有清单内的文件属于 Git 内置曲目，允许被联网更新覆盖；未列入清单的文件视为本地曲目，即使与远端同名也跳过并报告保留。
-- 远端新增且本地不存在的曲目可以安装，成功后自动加入归属清单；清单缺失时不会覆盖任何已有文件，清单损坏则停止更新。
+- 远端新增且本地不存在的曲目可以安装，成功后自动加入归属清单；远端已消失的 Git 曲目会先备份再删除并移出清单。清单缺失时不会覆盖任何已有文件，清单损坏则停止更新。
 - 本地 Git 曲目按 Git blob 规则计算校验值；Windows 检出的 TXT 会将 CRLF 规范化后比较，避免把换行差异误判为曲谱更新。
-- 下载进入曲库下的临时目录，逐文件核对大小与 Git blob SHA，并调用 `load_score` 试解析。全部通过后才开始替换，任何校验或解析失败都不会覆盖原文件。
-- 替换前将已有同名文件和归属清单复制到 `scores/.update-backups/<时间戳>/`，随后用 `os.replace` 原子替换；安装中途失败会回滚已处理文件。
+- 清单和文件请求遇到连接重置、超时、不完整响应或可重试 HTTP 状态时最多尝试 3 次，退避 1、2 秒；错误信息会注明清单或具体文件名。
+- 下载进入曲库下的临时目录，逐文件核对声明长度、大小与 Git blob SHA，并调用 `load_score` 试解析。全部通过后才开始替换，任何校验或解析失败都不会覆盖原文件。
+- 替换或删除前将已有文件和归属清单复制到 `scores/.update-backups/<时间戳>/`，随后用 `os.replace` 原子替换；安装中途失败会回滚已处理文件，回滚失败会明确报告。
 曲库更新只处理曲谱数据和归属清单。网络请求与文件安装运行在后台线程，Qt 主线程只接收进度和结果信号。
 
 ### 6.5 完整程序更新
@@ -132,7 +133,7 @@ BPM=100
 - 仅 Windows 的 PyInstaller 冻结模式启用完整更新。程序版本由 `core/version.py` 统一提供，更新源为同一仓库的最新 GitHub Release。
 - 发布资产必须命名为 `HarmonicaPlayer-<版本>-windows-x64.zip`，并附带同名 `.sha256` 文件。ZIP 顶层为 `HarmonicaPlayer/`，其中包含 EXE、`_internal/`、`app-version.txt` 和 `scores/`。
 - 更新包与校验文件使用 GitHub 官方 Release Asset API，并以 `application/octet-stream` 请求资源；仅接受本仓库的 HTTPS Asset API 地址，避免 `github.com` 文件下载域名在部分网络环境下超时。下载使用流式写入和独立大小上限，核对 Release 声明大小及 SHA-256。元数据、校验文件和更新包请求遇到连接重置、超时或可重试 HTTP 状态时最多尝试 3 次；包下载先写入临时文件，完整校验通过后才原子替换，失败时清理半包并保留已有目标文件。解压拒绝路径穿越、绝对路径、符号链接、重复文件名和过量解压数据，并验证版本标记与运行依赖。
-- 暂存目录位于程序目录同级。合并曲库时，以旧 `.git-scores.json` 判断归属：清单内内置谱采用新包，清单外本地谱复制进新包；本地同名文件优先保留，并从新清单移除其 Git 归属，避免下次被误覆盖。既有 `.update-backups/` 一并保留。
+- 暂存目录位于程序目录同级。合并曲库时，以旧 `.git-scores.json` 判断归属：清单内内置谱采用新包，清单外本地谱复制进新包；本地同名文件按 Windows 大小写不敏感规则优先保留，并从新清单移除其 Git 归属，避免下次被误覆盖。既有 `.update-backups/` 一并保留。
 - 用户确认后启动带 BOM 的 Windows PowerShell 更新助手。助手等待原进程退出，将旧程序目录移为同级备份，再启用新目录并重启；替换或重启失败时恢复旧目录。失败日志位于程序目录旁的 `.HarmonicaPlayer-update.log`。
 - 更新过程中禁止演奏和切窗。退出前同步 QSettings、停止演奏并注销热键。源码模式不下载或执行程序更新包。
 
@@ -332,6 +333,7 @@ GetForegroundWindow
 ```bat
 python -m pip install -r requirements.txt pyinstaller
 python -m PyInstaller --noconfirm --clean --windowed --name HarmonicaPlayer main.py
+if exist dist\HarmonicaPlayer\scores rmdir /s /q dist\HarmonicaPlayer\scores
 xcopy /E /I /Y scores dist\HarmonicaPlayer\scores
 ```
 

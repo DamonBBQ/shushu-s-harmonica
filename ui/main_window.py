@@ -693,10 +693,11 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         count = len(check.updates)
+        removed_count = len(check.removed)
         conflict_count = len(check.local_conflicts)
         if conflict_count:
             self._append_log('保留本地同名曲谱：' + '、'.join(check.local_conflicts))
-        if not count:
+        if not count and not removed_count:
             self._updating = False
             suffix = f'；保留 {conflict_count} 个本地同名曲目' if conflict_count else ''
             self.lbl_update.setText(f'已是最新曲库（共检查 {check.total} 个文件）{suffix}')
@@ -711,32 +712,41 @@ class MainWindow(QMainWindow):
         conflict_hint = ''
         if conflict_count:
             conflict_hint = f'\n\n另有 {conflict_count} 个本地同名曲谱不在 Git 清单中，将保留不覆盖。'
+        changes = f'{count} 个新增或更新'
+        if removed_count:
+            changes += f'、{removed_count} 个旧 Git 曲目移除'
         answer = QMessageBox.question(
             self,
             '发现曲库更新',
-            f'发现 {count} 个新增或更新的曲谱，是否下载并安装？\n\n'
-            'Git 清单内的同名谱会被更新，原文件会备份；本地曲目不会被覆盖。'
+            f'发现曲库变化：{changes}，是否下载并安装？\n\n'
+            'Git 清单内的同名谱会被更新，远端已移除的 Git 旧曲目会先备份再删除；'
+            '本地曲目不会被覆盖。'
             f'{conflict_hint}',
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             self._updating = False
-            self.lbl_update.setText(f'发现 {count} 个更新，已取消')
-            self._append_log(f'已取消曲库更新（发现 {count} 个文件）')
+            self.lbl_update.setText(f'发现 {count + removed_count} 项变化，已取消')
+            self._append_log(f'已取消曲库更新（发现 {count + removed_count} 项变化）')
             self._update_controls()
             return
 
-        self.lbl_update.setText(f'准备下载 {count} 个更新…')
-        self._append_log(f'开始更新曲库：{count} 个文件')
-        threading.Thread(target=self._run_update_install, args=(check.updates,), daemon=True).start()
+        self.lbl_update.setText(f'准备同步曲库：{count} 个下载、{removed_count} 个移除…')
+        self._append_log(f'开始更新曲库：{count} 个文件，{removed_count} 个旧 Git 曲目')
+        threading.Thread(
+            target=self._run_update_install,
+            args=(check.updates, check.removed),
+            daemon=True,
+        ).start()
 
-    def _run_update_install(self, updates):
+    def _run_update_install(self, updates, removed):
         def report(done: int, total: int, name: str):
             self._bridge.update_progress.emit(done, total, name)
 
         try:
-            result = ScoreUpdater(SCORES_DIR).install_updates(updates, report)
+            result = ScoreUpdater(SCORES_DIR).install_updates(
+                updates, report, removed=removed)
         except Exception as exc:
             self._bridge.update_failed.emit(str(exc))
         else:
@@ -756,13 +766,16 @@ class MainWindow(QMainWindow):
         self._score_cache.clear()
         self._source_hashes.clear()
         count = len(result.installed)
-        self.lbl_update.setText(f'曲库已更新（{count} 个文件）')
-        self._append_log(f'曲库更新完成：{count} 个文件')
+        removed_count = len(result.removed)
+        total = count + removed_count
+        self.lbl_update.setText(f'曲库已更新（{total} 项变化）')
+        self._append_log(f'曲库更新完成：新增/更新 {count} 个，移除 {removed_count} 个')
         if result.backup_dir is not None:
-            self._append_log(f'被替换的原文件备份在：{result.backup_dir}')
+            self._append_log(f'被替换或删除的原文件备份在：{result.backup_dir}')
         self._refresh_scores()
         self._update_controls()
-        QMessageBox.information(self, '更新完成', f'曲库已更新，共处理 {count} 个文件。')
+        QMessageBox.information(
+            self, '更新完成', f'曲库已更新，新增/更新 {count} 个，移除 {removed_count} 个。')
 
     def _on_update_failed(self, message: str):
         if self._closing:
