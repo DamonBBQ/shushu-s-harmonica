@@ -111,6 +111,25 @@ class ScoreTests(unittest.TestCase):
         notes, _, dropped = build_play_notes(score.events, speed=1.0)
         self.assertEqual((len(notes), dropped), (247, 0))
 
+    def test_bundled_beyond_keeps_verified_sixteenth_duration(self):
+        root = Path(__file__).resolve().parents[1]
+        score = load_score(root / 'scores' / '海阔天空.txt')
+        unit = 60 / 82 / 4
+        actual = [
+            (event.pitch, round(event.start / unit), round(event.duration / unit))
+            for event in score.events
+        ]
+        self.assertEqual(len(actual), 330)
+        self.assertEqual(actual[20:24], [
+            (74, 143, 1),
+            (74, 144, 7),
+            (74, 156, 1),
+            (72, 158, 1),
+        ])
+        self.assertAlmostEqual(score.length, 84 * 4 * 60 / 82)
+        notes, _, dropped = build_play_notes(score.events, speed=1.0)
+        self.assertEqual((len(notes), dropped), (330, 0))
+
     def test_invalid_txt_reports_line_and_token(self):
         cases = (
             ('BPM=120\n1 9 2', r'第 2 行.*9'),
