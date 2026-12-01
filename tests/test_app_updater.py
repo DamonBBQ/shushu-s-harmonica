@@ -249,6 +249,26 @@ class ApplicationUpdaterTests(unittest.TestCase):
         self.assertEqual(Path(config['install_dir']), install_dir.resolve())
         self.assertTrue(Path(config['backup_dir']).is_relative_to(install_dir.resolve().parent))
 
+    def test_prepare_preserves_case_variant_local_score(self):
+        install_dir, scores_dir, data = self.make_package()
+        (scores_dir / 'new.txt').unlink()
+        (scores_dir / 'NEW.TXT').write_text('TITLE=local case variant\nBPM=60\n6\n', encoding='utf-8')
+        release = self.release(data)
+
+        def download(_release, destination, _progress):
+            destination.write_bytes(data)
+
+        with patch.object(self.updater, 'download', side_effect=download):
+            prepared = self.updater.prepare_update(release, install_dir, scores_dir)
+        self.addCleanup(prepared.cleanup)
+        app_scores = prepared.staging_dir / 'payload' / 'HarmonicaPlayer' / 'scores'
+        names = {path.name for path in app_scores.iterdir() if path.suffix.lower() == '.txt'}
+        self.assertIn('NEW.TXT', names)
+        self.assertNotIn('new.txt', names)
+        self.assertIn('local case variant', (app_scores / 'NEW.TXT').read_text(encoding='utf-8'))
+        manifest = json.loads((app_scores / '.git-scores.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['scores'], ['built-in.txt'])
+
     def test_prepare_cleans_staging_when_local_manifest_is_corrupt(self):
         install_dir, scores_dir, data = self.make_package()
         (scores_dir / '.git-scores.json').write_text('{broken', encoding='utf-8')

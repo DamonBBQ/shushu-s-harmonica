@@ -1,10 +1,12 @@
 import json
 import os
 import unittest
+from http.client import IncompleteRead
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import mido
 
@@ -19,7 +21,7 @@ from core.score import (
     load_txt,
     score_artist_candidates,
 )
-from core.updater import RemoteScore, ScoreUpdater, UpdateError, git_blob_sha
+from core.updater import RemoteScore, ScoreUpdater, UpdateError, _read_url, git_blob_sha
 
 
 class ScoreTests(unittest.TestCase):
@@ -219,6 +221,22 @@ class PlaybackPlanTests(unittest.TestCase):
         self.assertEqual(manual_only, 12)
 
 
+class Response:
+    def __init__(self, data, headers=None):
+        self.data = data
+        self.headers = headers or {}
+        self.stream = BytesIO(data)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self, size=-1):
+        return self.stream.read(size)
+
+
 class ScoreUpdaterTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -263,6 +281,96 @@ class ScoreUpdaterTests(unittest.TestCase):
         self.assertEqual(check.total, 3)
         self.assertEqual([item.name for item in check.updates], ['added.txt', 'changed.txt'])
 
+    def test_check_reports_managed_scores_removed_from_remote(self):
+        old_data = b'TITLE=old\nBPM=60\n1\n'
+        custom_data = b'TITLE=custom\nBPM=60\n5 6\n'
+        new_data = b'TITLE=new\nBPM=60\n3 4\n'
+        (self.scores_dir / 'old.txt').write_bytes(old_data)
+        (self.scores_dir / 'custom.txt').write_bytes(custom_data)
+        self.write_manifest(['old.txt'])
+        remote = (self.remote('new.txt', new_data),)
+
+        with patch('core.updater._fetch_remote_scores', return_value=remote):
+            check = self.updater.check_for_updates()
+
+        self.assertEqual(check.updates, remote)
+        self.assertEqual(check.removed, ('old.txt',))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows case-insensitive filenames')
+    def test_case_only_remote_rename_is_not_treated_as_removal(self):
+        data = b'TITLE=same\nBPM=60\n1 2\n'
+        (self.scores_dir / 'Song.txt').write_bytes(data)
+        self.write_manifest(['Song.txt'])
+        remote = (self.remote('song.txt', data),)
+
+        with patch('core.updater._fetch_remote_scores', return_value=remote):
+            check = self.updater.check_for_updates()
+
+        self.assertEqual(check.updates, ())
+        self.assertEqual(check.removed, ())
+        self.assertEqual((self.scores_dir / 'Song.txt').read_bytes(), data)
+
+    def test_install_removes_only_managed_scores_and_backs_them_up(self):
+        old_data = b'TITLE=old\nBPM=60\n1\n'
+        custom_data = b'TITLE=custom\nBPM=60\n5 6\n'
+        new_data = b'TITLE=new\nBPM=60\n3 4\n'
+        old_path = self.scores_dir / 'old.txt'
+        custom_path = self.scores_dir / 'custom.txt'
+        old_path.write_bytes(old_data)
+        custom_path.write_bytes(custom_data)
+        self.write_manifest(['old.txt'])
+        remote = self.remote('new.txt', new_data)
+
+        with patch.object(self.updater, '_download', return_value=new_data):
+            result = self.updater.install_updates((remote,), removed=('old.txt',))
+
+        self.assertFalse(old_path.exists())
+        self.assertEqual(custom_path.read_bytes(), custom_data)
+        self.assertEqual((self.scores_dir / 'new.txt').read_bytes(), new_data)
+        self.assertEqual(result.removed, (old_path,))
+        self.assertIsNotNone(result.backup_dir)
+        self.assertEqual((result.backup_dir / 'old.txt').read_bytes(), old_data)
+        manifest = json.loads((self.scores_dir / '.git-scores.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['scores'], ['new.txt'])
+
+    def test_removing_missing_managed_score_updates_manifest(self):
+        self.write_manifest(['missing.txt'])
+
+        result = self.updater.install_updates((), removed=('missing.txt',))
+
+        self.assertEqual(result.installed, ())
+        self.assertEqual(result.removed, ())
+        self.assertIsNotNone(result.backup_dir)
+        manifest = json.loads((self.scores_dir / '.git-scores.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['scores'], [])
+
+    def test_manifest_failure_rolls_back_updates_and_removals(self):
+        first_old = b'TITLE=first\nBPM=60\n1\n'
+        first_new = b'TITLE=first\nBPM=60\n1 2\n'
+        removed_old = b'TITLE=removed\nBPM=60\n3\n'
+        first_path = self.scores_dir / 'first.txt'
+        removed_path = self.scores_dir / 'removed.txt'
+        first_path.write_bytes(first_old)
+        removed_path.write_bytes(removed_old)
+        self.write_manifest(['first.txt', 'removed.txt'])
+        real_replace = os.replace
+
+        def fail_manifest(source, target):
+            if Path(target).name == '.git-scores.json':
+                raise OSError('manifest is locked')
+            return real_replace(source, target)
+
+        with (patch.object(self.updater, '_download', return_value=first_new),
+              patch('core.updater.os.replace', side_effect=fail_manifest)):
+            with self.assertRaisesRegex(UpdateError, '安装曲库更新失败'):
+                self.updater.install_updates(
+                    (self.remote('first.txt', first_new),), removed=('removed.txt',))
+
+        self.assertEqual(first_path.read_bytes(), first_old)
+        self.assertEqual(removed_path.read_bytes(), removed_old)
+        manifest = json.loads((self.scores_dir / '.git-scores.json').read_text(encoding='utf-8'))
+        self.assertEqual(set(manifest['scores']), {'first.txt', 'removed.txt'})
+
     def test_windows_crlf_checkout_matches_git_blob(self):
         data = b'TITLE=same\nBPM=60\n1 2\n'
         (self.scores_dir / 'same.txt').write_bytes(data.replace(b'\n', b'\r\n'))
@@ -278,11 +386,56 @@ class ScoreUpdaterTests(unittest.TestCase):
         original = b'TITLE=local\nBPM=60\n1 2\n'
         (self.scores_dir / 'local.txt').write_bytes(original)
 
-        with patch('core.updater.urlopen', side_effect=URLError('offline')):
-            with self.assertRaisesRegex(UpdateError, '无法连接 GitHub'):
+        with (patch('core.updater.urlopen', side_effect=URLError('offline')) as opener,
+              patch('core.updater.time.sleep') as sleep):
+            with self.assertRaisesRegex(UpdateError, '无法连接 GitHub.*曲库清单'):
                 self.updater.check_for_updates()
 
+        self.assertEqual(opener.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
         self.assertEqual((self.scores_dir / 'local.txt').read_bytes(), original)
+
+    def test_score_read_retries_connection_reset(self):
+        reset = URLError(ConnectionResetError(10054, 'connection reset'))
+        with (patch('core.updater.urlopen', side_effect=(
+                reset, Response(b'{}', {'Content-Length': '2'}))) as opener,
+              patch('core.updater.time.sleep') as sleep):
+            self.assertEqual(_read_url('https://github.com/scores', 10), b'{}')
+        self.assertEqual(opener.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_score_read_retries_incomplete_response(self):
+        with (patch('core.updater.urlopen', side_effect=(
+                Response(b'{', {'Content-Length': '2'}),
+                Response(b'{}', {'Content-Length': '2'}))) as opener,
+              patch('core.updater.time.sleep')):
+            self.assertEqual(_read_url('https://github.com/scores', 10), b'{}')
+        self.assertEqual(opener.call_count, 2)
+
+    def test_score_read_retries_incomplete_read_exception(self):
+        with (patch('core.updater.urlopen', side_effect=(
+                IncompleteRead(b'{', 1), Response(b'{}', {'Content-Length': '2'}))) as opener,
+              patch('core.updater.time.sleep')):
+            self.assertEqual(_read_url('https://github.com/scores', 10), b'{}')
+        self.assertEqual(opener.call_count, 2)
+
+    def test_score_download_retries_reset_and_verifies_blob(self):
+        data = b'TITLE=new\nBPM=60\n1 2\n'
+        reset = URLError(ConnectionResetError(10054, 'connection reset'))
+        with (patch('core.updater.urlopen', side_effect=(
+                reset, Response(data, {'Content-Length': str(len(data))}))) as opener,
+              patch('core.updater.time.sleep')):
+            self.assertEqual(self.updater._download(self.remote('new.txt', data)), data)
+        self.assertEqual(opener.call_count, 2)
+
+    def test_score_read_does_not_retry_rate_limit(self):
+        error = HTTPError('https://github.com/scores', 429, 'Too Many Requests', {}, BytesIO())
+        with (patch('core.updater.urlopen', side_effect=error) as opener,
+              patch('core.updater.time.sleep') as sleep):
+            with self.assertRaisesRegex(UpdateError, '请求过于频繁'):
+                _read_url('https://github.com/scores', 10)
+        self.assertEqual(opener.call_count, 1)
+        sleep.assert_not_called()
 
     def test_install_backs_up_replaced_scores_and_keeps_custom_files(self):
         old_data = b'TITLE=changed\nBPM=60\n1\n'

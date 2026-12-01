@@ -753,6 +753,24 @@ class MiniWindowTest(unittest.TestCase):
         self.assertTrue(self.window.btn_update.isEnabled())
         information.assert_called_once()
 
+    def test_update_removes_managed_scores_missing_from_remote(self):
+        (self.scores_dir / '.git-scores.json').write_text(json.dumps({
+            'version': 1, 'scores': ['a.txt'],
+        }), encoding='utf-8')
+        check = UpdateCheck(updates=(), total=3, removed=('a.txt',))
+        with (patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=check),
+              patch.object(main_window.QMessageBox, 'question',
+                           return_value=QMessageBox.StandardButton.Yes),
+              patch.object(main_window.QMessageBox, 'information') as information):
+            self.window.btn_update.click()
+            self.wait_for(lambda: not self.window._updating and self.window.list_scores.count() == 2)
+
+        self.assertFalse((self.scores_dir / 'a.txt').exists())
+        self.assertTrue((self.scores_dir / 'b.txt').is_file())
+        self.assertTrue((self.scores_dir / 'c.txt').is_file())
+        self.assertIn('曲库已更新（1 项变化）', self.window.lbl_update.text())
+        self.assertIn('移除 1 个', information.call_args.args[2])
+
     def test_frozen_update_installs_complete_application_package(self):
         release = main_window.ApplicationRelease(
             version='1.1.0',

@@ -6,8 +6,10 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
@@ -22,6 +24,8 @@ _API_URL = f'https://api.github.com/repos/{_REPOSITORY}/contents/scores?ref={_BR
 _RAW_ROOT = f'https://raw.githubusercontent.com/{_REPOSITORY}/{_BRANCH}/scores'
 _MANIFEST_NAME = '.git-scores.json'
 _TIMEOUT_SECONDS = 20
+_MAX_NETWORK_ATTEMPTS = 3
+_RETRYABLE_HTTP_STATUS = {408, 425, 429, 500, 502, 503, 504}
 _MAX_MANIFEST_BYTES = 1024 * 1024
 _MAX_SCORE_BYTES = 8 * 1024 * 1024
 _MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -44,12 +48,14 @@ class UpdateCheck:
     updates: tuple[RemoteScore, ...]
     total: int
     local_conflicts: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class InstallResult:
     installed: tuple[Path, ...]
     backup_dir: Path | None
+    removed: tuple[Path, ...] = ()
 
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -61,27 +67,49 @@ def git_blob_sha(data: bytes) -> str:
     return hashlib.sha1(header + data).hexdigest()
 
 
-def _read_url(url: str, limit: int, *, accept: str | None = None) -> bytes:
+def _score_key(name: str) -> str:
+    return name.casefold() if os.name == 'nt' else name
+
+
+def _read_url(
+    url: str,
+    limit: int,
+    *,
+    accept: str | None = None,
+    resource: str = '更新数据',
+) -> bytes:
     headers = {'User-Agent': 'HarmonicaPlayer-Score-Updater'}
     if accept:
         headers['Accept'] = accept
-    request = Request(url, headers=headers)
-    try:
-        with urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
-            content_length = response.headers.get('Content-Length')
-            if content_length and content_length.isdigit() and int(content_length) > limit:
-                raise UpdateError('更新文件超过允许大小，已取消下载')
-            data = response.read(limit + 1)
-    except HTTPError as exc:
-        if exc.code in (403, 429):
-            raise UpdateError('GitHub 更新接口暂时拒绝访问（可能请求过于频繁），请稍后重试') from exc
-        raise UpdateError(f'更新服务器返回 HTTP {exc.code}') from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, 'reason', exc)
-        raise UpdateError(f'无法连接 GitHub 更新服务器：{reason}') from exc
-    if len(data) > limit:
-        raise UpdateError('更新文件超过允许大小，已取消下载')
-    return data
+    for attempt in range(_MAX_NETWORK_ATTEMPTS):
+        try:
+            with urlopen(Request(url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
+                content_length = response.headers.get('Content-Length')
+                expected_length = (int(content_length)
+                                   if content_length and content_length.isdigit() else None)
+                if expected_length is not None and expected_length > limit:
+                    raise UpdateError('更新文件超过允许大小，已取消下载')
+                data = response.read(limit + 1)
+                if expected_length is not None and len(data) != expected_length:
+                    raise IncompleteRead(data, max(0, expected_length - len(data)))
+        except HTTPError as exc:
+            exc.close()
+            if exc.code in (403, 429):
+                raise UpdateError('GitHub 更新接口暂时拒绝访问（可能请求过于频繁），请稍后重试') from exc
+            if exc.code in _RETRYABLE_HTTP_STATUS and attempt + 1 < _MAX_NETWORK_ATTEMPTS:
+                time.sleep(2 ** attempt)
+                continue
+            raise UpdateError(f'更新服务器返回 HTTP {exc.code}（{resource}）') from exc
+        except (URLError, TimeoutError, OSError, IncompleteRead) as exc:
+            if attempt + 1 < _MAX_NETWORK_ATTEMPTS:
+                time.sleep(2 ** attempt)
+                continue
+            reason = getattr(exc, 'reason', exc)
+            raise UpdateError(f'无法连接 GitHub 更新服务器（{resource}）：{reason}') from exc
+        if len(data) > limit:
+            raise UpdateError('更新文件超过允许大小，已取消下载')
+        return data
+    raise UpdateError(f'无法连接 GitHub 更新服务器（{resource}）')
 
 
 def _fetch_remote_scores() -> tuple[RemoteScore, ...]:
@@ -89,6 +117,7 @@ def _fetch_remote_scores() -> tuple[RemoteScore, ...]:
         _API_URL,
         _MAX_MANIFEST_BYTES,
         accept='application/vnd.github+json',
+        resource='曲库清单',
     )
     try:
         entries = json.loads(raw.decode('utf-8'))
@@ -129,6 +158,7 @@ class ScoreUpdater:
     def check_for_updates(self) -> UpdateCheck:
         remote_scores = _fetch_remote_scores()
         managed_scores = self._load_managed_scores()
+        managed_keys = {_score_key(name) for name in managed_scores}
         updates: list[RemoteScore] = []
         local_conflicts: list[str] = []
         for remote in remote_scores:
@@ -140,7 +170,7 @@ class ScoreUpdater:
                 continue
             except OSError as exc:
                 raise UpdateError(f'无法读取本地曲谱 {remote.name}：{exc}') from exc
-            if remote.name not in managed_scores:
+            if _score_key(remote.name) not in managed_keys:
                 local_conflicts.append(remote.name)
                 continue
             if git_blob_sha(local_data) != remote.blob_sha:
@@ -149,23 +179,37 @@ class ScoreUpdater:
                         and git_blob_sha(local_data.replace(b'\r\n', b'\n')) == remote.blob_sha):
                     continue
                 updates.append(remote)
+        remote_keys = {_score_key(score.name) for score in remote_scores}
+        removed = tuple(sorted(
+            (name for name in managed_scores if _score_key(name) not in remote_keys),
+            key=str.casefold,
+        ))
         return UpdateCheck(
             updates=tuple(updates),
             total=len(remote_scores),
             local_conflicts=tuple(local_conflicts),
+            removed=removed,
         )
 
     def install_updates(
         self,
         updates: tuple[RemoteScore, ...],
         progress: ProgressCallback | None = None,
+        *,
+        removed: tuple[str, ...] = (),
     ) -> InstallResult:
-        if not updates:
+        if not updates and not removed:
             return InstallResult(installed=(), backup_dir=None)
         if sum(update.size for update in updates) > _MAX_TOTAL_BYTES:
             raise UpdateError('本次曲库更新超过允许的总大小，已取消下载')
         managed_scores = self._load_managed_scores()
-        updated_managed = managed_scores | {update.name for update in updates}
+        update_names = {update.name for update in updates}
+        unknown_removals = set(removed) - managed_scores
+        if unknown_removals:
+            raise UpdateError('准备删除的曲目不在 Git 清单中，已取消更新')
+        if update_names & set(removed):
+            raise UpdateError('同一曲谱不能同时更新和删除，已取消更新')
+        updated_managed = (managed_scores | update_names) - set(removed)
         manifest_changed = updated_managed != managed_scores
 
         try:
@@ -174,6 +218,7 @@ class ScoreUpdater:
             raise UpdateError(f'无法创建曲库目录：{exc}') from exc
 
         installed: list[Path] = []
+        removed_paths: list[Path] = []
         replaced: list[tuple[Path, Path | None]] = []
         backup_dir: Path | None = None
         try:
@@ -218,6 +263,18 @@ class ScoreUpdater:
                     replaced.append((target, backup))
                     installed.append(target)
 
+                for name in removed:
+                    target = self.scores_dir / name
+                    if not target.exists():
+                        continue
+                    if backup_dir is None:
+                        backup_dir = self._new_backup_dir()
+                    backup = backup_dir / name
+                    shutil.copy2(target, backup)
+                    target.unlink()
+                    replaced.append((target, backup))
+                    removed_paths.append(target)
+
                 if manifest_changed:
                     target = self.scores_dir / _MANIFEST_NAME
                     backup: Path | None = None
@@ -228,14 +285,21 @@ class ScoreUpdater:
                         shutil.copy2(target, backup)
                     os.replace(staging / _MANIFEST_NAME, target)
                     replaced.append((target, backup))
-        except UpdateError:
-            self._rollback(replaced)
+        except UpdateError as exc:
+            try:
+                self._rollback(replaced)
+            except UpdateError as rollback_exc:
+                raise UpdateError(f'{exc}；{rollback_exc}') from exc
             raise
         except OSError as exc:
-            self._rollback(replaced)
+            try:
+                self._rollback(replaced)
+            except UpdateError as rollback_exc:
+                raise UpdateError(f'安装曲库更新失败：{exc}；{rollback_exc}') from exc
             raise UpdateError(f'安装曲库更新失败：{exc}') from exc
 
-        return InstallResult(installed=tuple(installed), backup_dir=backup_dir)
+        return InstallResult(
+            installed=tuple(installed), backup_dir=backup_dir, removed=tuple(removed_paths))
 
     def _load_managed_scores(self) -> set[str]:
         path = self.scores_dir / _MANIFEST_NAME
@@ -267,7 +331,11 @@ class ScoreUpdater:
         return json.dumps(payload, ensure_ascii=False, indent=2) + '\n'
 
     def _download(self, update: RemoteScore) -> bytes:
-        data = _read_url(f'{_RAW_ROOT}/{quote(update.name, safe="")}', _MAX_SCORE_BYTES)
+        data = _read_url(
+            f'{_RAW_ROOT}/{quote(update.name, safe="")}',
+            _MAX_SCORE_BYTES,
+            resource=update.name,
+        )
         if len(data) != update.size:
             raise UpdateError(f'{update.name} 的下载大小与更新清单不一致')
         if git_blob_sha(data) != update.blob_sha:
@@ -284,11 +352,14 @@ class ScoreUpdater:
 
     @staticmethod
     def _rollback(replaced: list[tuple[Path, Path | None]]) -> None:
+        errors: list[str] = []
         for target, backup in reversed(replaced):
             try:
                 if backup is None:
                     target.unlink(missing_ok=True)
                 else:
                     shutil.copy2(backup, target)
-            except OSError:
-                continue
+            except OSError as exc:
+                errors.append(f'{target.name}：{exc}')
+        if errors:
+            raise UpdateError('部分文件回滚失败：' + '；'.join(errors))

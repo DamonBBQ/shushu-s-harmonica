@@ -374,19 +374,25 @@ class ApplicationUpdater:
         packaged_managed = ScoreUpdater(packaged_scores).managed_score_names()
         if not scores_dir.is_dir():
             return
+        managed_casefold = {name.casefold() for name in managed}
+        packaged_by_casefold = {name.casefold(): name for name in packaged_managed}
         local_conflicts: set[str] = set()
         try:
             for source in scores_dir.iterdir():
-                if source.name == '.git-scores.json' or source.name in managed:
+                if (source.name.casefold() == '.git-scores.json'
+                        or source.name.casefold() in managed_casefold):
                     continue
                 if source.name == '.update-backups' and source.is_dir():
                     shutil.copytree(source, packaged_scores / source.name, dirs_exist_ok=True)
                     continue
                 if source.suffix.lower() not in (*MIDI_SUFFIXES, '.txt') or not source.is_file():
                     continue
+                packaged_name = packaged_by_casefold.get(source.name.casefold())
+                if packaged_name is not None:
+                    if source.name != packaged_name:
+                        (packaged_scores / packaged_name).unlink(missing_ok=True)
+                    local_conflicts.add(packaged_name)
                 shutil.copy2(source, packaged_scores / source.name)
-                if source.name in packaged_managed:
-                    local_conflicts.add(source.name)
             if local_conflicts:
                 (packaged_scores / '.git-scores.json').write_text(
                     ScoreUpdater._serialize_manifest(packaged_managed - local_conflicts),
