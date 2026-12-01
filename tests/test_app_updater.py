@@ -20,6 +20,7 @@ from core.app_updater import (
     _read_url,
     parse_version,
 )
+from core.version import __version__
 
 
 class Response:
@@ -85,6 +86,18 @@ class ApplicationUpdaterTests(unittest.TestCase):
         self.assertGreater(parse_version('1.10.0'), parse_version('1.9.9'))
         with self.assertRaises(UpdateError):
             parse_version('1.1-beta')
+
+    def test_installed_version_prefers_valid_app_version_marker(self):
+        install_dir = self.root / 'HarmonicaPlayer'
+        install_dir.mkdir()
+        marker = install_dir / 'app-version.txt'
+        marker.write_text(' 1.5.5\n', encoding='utf-8')
+        self.assertEqual(ApplicationUpdater.installed_version(install_dir), '1.5.5')
+
+        marker.write_text('debug-build', encoding='utf-8')
+        self.assertEqual(ApplicationUpdater.installed_version(install_dir), __version__)
+        self.assertEqual(
+            ApplicationUpdater.installed_version(self.root / 'missing'), __version__)
 
     def test_check_selects_versioned_package_and_checksum(self):
         release = self.release()

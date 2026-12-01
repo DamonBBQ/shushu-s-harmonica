@@ -110,6 +110,17 @@ MAIN_WINDOW_STYLE = '''
     }
     QListWidget#scoreList::item:disabled { color: #8499B2; }
     QListWidget#scoreList::item:selected:disabled { color: #B5C9E0; }
+    QTabWidget#libraryTabs::pane { border: 1px solid #2A3D55; border-top: 0; }
+    QTabBar::tab {
+        color: #9EB3CC;
+        background-color: #182638;
+        border: 1px solid #2A3D55;
+        border-bottom: 0;
+        padding: 6px 16px;
+        min-width: 92px;
+    }
+    QTabBar::tab:selected { color: #F2F7FF; background-color: #284565; }
+    QTabBar::tab:hover:!selected { background-color: #20334C; }
     QPlainTextEdit#logText {
         color: #B6C7DB;
         background-color: #0E1826;

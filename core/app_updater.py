@@ -130,6 +130,24 @@ def _safe_download_url(url: str) -> bool:
 
 
 class ApplicationUpdater:
+    @staticmethod
+    def installed_version(install_dir: str | Path | None = None) -> str:
+        """读取安装目录的版本标记；缺失或无效时回退到编译版本。"""
+        if install_dir is not None:
+            marker = Path(install_dir) / 'app-version.txt'
+            try:
+                value = marker.read_text(encoding='utf-8').strip()
+            except (OSError, UnicodeDecodeError):
+                value = ''
+            if value:
+                try:
+                    parse_version(value)
+                except UpdateError:
+                    pass
+                else:
+                    return value
+        return __version__
+
     def check_for_update(self, current_version: str = __version__) -> ApplicationRelease | None:
         try:
             raw = _read_url(

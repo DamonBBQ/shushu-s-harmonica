@@ -10,8 +10,20 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 from statistics import median
 
-from PySide6.QtCore import QObject, QPoint, QSettings, QSignalBlocker, QStandardPaths, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QKeySequence, QShortcut
+from PySide6.QtCore import (
+    QEvent,
+    QModelIndex,
+    QObject,
+    QPoint,
+    QRect,
+    QSettings,
+    QSignalBlocker,
+    QStandardPaths,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QBrush, QColor, QCursor, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -35,6 +47,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -81,7 +96,10 @@ _ACTIVE_STATES = ('countdown', 'playing', 'paused', 'waiting_game')
 _SCORE_SUFFIXES = SCORE_SUFFIXES
 _SCORE_SOURCE_ROLE = Qt.UserRole + 1
 _SCORE_GROUP_ROLE = Qt.UserRole + 2
+_SCORE_FAVORITE_ROLE = Qt.UserRole + 3
 _SONG_PREFERENCES_KEY = 'playback/songPreferences'
+_FAVORITES_KEY = 'library/favorites'
+_COLLAPSED_GROUPS_KEY = 'library/collapsedGroups'
 _DEFAULT_SPEED_PERCENT = 100
 _DEFAULT_TRANSPOSE = 0
 
@@ -112,8 +130,61 @@ class _Bridge(QObject):
     update_failed = Signal(str)
 
 
+class _ScoreListDelegate(QStyledItemDelegate):
+    """在曲目行右侧绘制爱心按钮，并转发点击。"""
+
+    favoriteToggled = Signal(str)
+
+    @staticmethod
+    def _heart_rect(option: QStyleOptionViewItem) -> QRect:
+        return QRect(option.rect.right() - 34, option.rect.top(), 30, option.rect.height())
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        super().paint(painter, option, index)
+        if index.data(_SCORE_GROUP_ROLE) is not None or not index.data(Qt.UserRole):
+            return
+        liked = bool(index.data(_SCORE_FAVORITE_ROLE))
+        painter.save()
+        painter.setPen(QColor('#F06292') if liked else QColor('#7E93AD'))
+        font = painter.font()
+        font.setPointSize(font.pointSize() + 3)
+        painter.setFont(font)
+        painter.drawText(self._heart_rect(option), Qt.AlignCenter, '♥' if liked else '♡')
+        painter.restore()
+
+    def editorEvent(
+        self,
+        event: QEvent,
+        model,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> bool:
+        if (event.type() == QEvent.MouseButtonPress
+                and event.button() == Qt.LeftButton
+                and index.data(_SCORE_GROUP_ROLE) is None
+                and index.data(Qt.UserRole)
+                and self._heart_rect(option).contains(
+                    event.position().toPoint() if hasattr(event, 'position') else event.pos())):
+            self.favoriteToggled.emit(str(index.data(Qt.UserRole)))
+            return True
+        return super().editorEvent(event, model, option, index)
+
+
 class MainWindow(QMainWindow):
     closed = Signal()
+
+    def _read_settings_list(self, key: str) -> list[str]:
+        value = self._settings.value(key, [])
+        if isinstance(value, str):
+            value = [value]
+        if isinstance(value, (list, tuple)):
+            return [str(item) for item in value if str(item)]
+        return []
 
     def __init__(self):
         super().__init__()
@@ -156,6 +227,9 @@ class MainWindow(QMainWindow):
         self._pending_mini_score: Path | None = None
         self._settings = QSettings('DamonBBQ', 'shushu-s-harmonica')
         self._managed_scores: set[str] = set()
+        self._favorites: set[str] = set(self._read_settings_list(_FAVORITES_KEY))
+        self._collapsed_groups: set[str] = set(self._read_settings_list(_COLLAPSED_GROUPS_KEY))
+        self._favorites_only = False
         self._empty_library_text = '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
 
         self._build_ui()
@@ -218,6 +292,17 @@ class MainWindow(QMainWindow):
         library.setObjectName('libraryCard')
         left = QVBoxLayout(library)
         left.setSpacing(8)
+        self.library_tabs = QTabWidget()
+        self.library_tabs.setObjectName('libraryTabs')
+        self.tab_all = QWidget()
+        self.tab_favorites = QWidget()
+        self.library_tabs.addTab(self.tab_all, '全部歌曲')
+        self.library_tabs.addTab(self.tab_favorites, '我喜欢的歌曲')
+        for page in (self.tab_all, self.tab_favorites):
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(0, 0, 0, 0)
+        self.library_tabs.currentChanged.connect(self._on_library_tab_changed)
+
         self.list_scores = QListWidget()
         self.list_scores.setObjectName('scoreList')
         self.list_scores.setAlternatingRowColors(True)
@@ -225,6 +310,11 @@ class MainWindow(QMainWindow):
         self.list_scores.customContextMenuRequested.connect(self._show_library_menu)
         self.list_scores.currentItemChanged.connect(self._on_score_selected)
         self.list_scores.itemDoubleClicked.connect(self._on_score_double_clicked)
+        self.list_scores.itemClicked.connect(self._on_score_clicked)
+        self._score_delegate = _ScoreListDelegate(self.list_scores)
+        self._score_delegate.favoriteToggled.connect(self._toggle_favorite)
+        self.list_scores.setItemDelegate(self._score_delegate)
+        self.tab_all.layout().addWidget(self.list_scores)
         self._delete_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self.list_scores)
         self._delete_shortcut.setAutoRepeat(False)
         self._delete_shortcut.activated.connect(self._delete_selected_score)
@@ -281,7 +371,7 @@ class MainWindow(QMainWindow):
         self.lbl_update.setObjectName('hint')
         self.lbl_update.setWordWrap(True)
         left.addWidget(self.lbl_update)
-        left.addWidget(self.list_scores, 1)
+        left.addWidget(self.library_tabs, 1)
         details = QFrame()
         details.setObjectName('trackSummary')
         details_layout = QVBoxLayout(details)
@@ -563,20 +653,25 @@ class MainWindow(QMainWindow):
         visible_files = [
             path for path in files
             if (source_filter == 'all' or self._score_source(path) == source_filter)
+            and (not self._favorites_only or path.name in self._favorites)
             and (not query or query in path.stem.casefold() or query in path.name.casefold()
                  or query in artists.get(path.name, '').casefold())
         ]
         git_count = sum(self._score_source(path) == 'git' for path in files)
         local_count = len(files) - git_count
-        if len(visible_files) == len(files):
-            self.lbl_library_summary.setText(f'共 {len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
+        summary = (f'共 {len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}'
+                   if len(visible_files) == len(files)
+                   else f'显示 {len(visible_files)}/{len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
+        self.lbl_library_summary.setText(f'{summary} · 喜欢 {len(self._favorites)}')
+        if self._favorites_only:
+            self._empty_library_text = (
+                '还没有喜欢的歌曲，点击歌曲右侧的爱心即可收藏'
+                if not self._favorites else '当前筛选没有匹配的收藏曲目，请调整搜索或来源筛选')
         else:
-            self.lbl_library_summary.setText(
-                f'显示 {len(visible_files)}/{len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
-        self._empty_library_text = (
-            '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
-            if not files else '当前筛选没有匹配曲目，请调整搜索或来源筛选'
-        )
+            self._empty_library_text = (
+                '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
+                if not files else '当前筛选没有匹配曲目，请调整搜索或来源筛选'
+            )
 
         stems = Counter(path.stem.casefold() for path in files)
 
@@ -585,25 +680,31 @@ class MainWindow(QMainWindow):
             badge = 'Git' if source == 'git' else '本地'
             title = path.name if stems[path.stem.casefold()] > 1 else path.stem
             prefix = '    ' if grouped else ''
+            liked = path.name in self._favorites
             item = QListWidgetItem(f'{prefix}[{badge}] {title}')
             item.setData(Qt.UserRole, str(path))
             item.setData(_SCORE_SOURCE_ROLE, source)
-            item.setToolTip(f'{self._source_name(source)}曲目\n{path}')
+            item.setData(_SCORE_FAVORITE_ROLE, liked)
+            item.setToolTip(
+                f'{self._source_name(source)}曲目\n{path}\n'
+                f'{"取消喜欢" if liked else "点击爱心标记为喜欢"}')
             self.list_scores.addItem(item)
             return item
 
         def add_artist_group(artist: str, paths: list[Path]) -> None:
             total = artist_counts[artist]
             count = str(total) if len(paths) == total else f'{len(paths)}/{total}'
-            header = QListWidgetItem(f'{artist}（{count} 首）')
+            collapsed = artist in self._collapsed_groups
+            arrow = '▸' if collapsed else '▾'
+            header = QListWidgetItem(f'{arrow} {artist}（{count} 首）')
             header.setData(_SCORE_GROUP_ROLE, artist)
-            header.setFlags(header.flags() & ~Qt.ItemIsSelectable)
+            header.setFlags((header.flags() | Qt.ItemIsEnabled) & ~Qt.ItemIsSelectable)
             font = header.font()
             font.setBold(True)
             header.setFont(font)
             header.setForeground(QBrush(QColor('#DFEAF8')))
             header.setBackground(QBrush(QColor('#20334C')))
-            header.setToolTip(f'歌手分组 · 共 {total} 首\n当前显示 {len(paths)} 首')
+            header.setToolTip(f'歌手分组 · 共 {total} 首\n点击展开或收起')
             self.list_scores.addItem(header)
 
         with QSignalBlocker(self.list_scores):
@@ -621,6 +722,8 @@ class MainWindow(QMainWindow):
             for artist in sorted(grouped, key=str.casefold):
                 paths = sorted(grouped[artist], key=lambda path: path.name.lower())
                 add_artist_group(artist, paths)
+                if artist in self._collapsed_groups:
+                    continue
                 for path in paths:
                     item = add_song(path, grouped=True)
                     if path == selected:
@@ -651,8 +754,10 @@ class MainWindow(QMainWindow):
         app_error = None
         try:
             if getattr(sys, 'frozen', False):
+                install_dir = Path(sys.executable).resolve().parent
+                current_version = ApplicationUpdater.installed_version(install_dir)
                 try:
-                    release = ApplicationUpdater().check_for_update()
+                    release = ApplicationUpdater().check_for_update(current_version)
                 except UpdateError as exc:
                     app_error = str(exc)
                     self._bridge.log.emit(f'程序更新检查失败（{app_error}），继续检查曲库')
@@ -660,6 +765,8 @@ class MainWindow(QMainWindow):
                     if release is not None:
                         self._bridge.app_update_checked.emit(release)
                         return
+                    self._bridge.log.emit(
+                        f'程序已是最新版本 v{current_version}，继续检查曲库')
             check = ScoreUpdater(SCORES_DIR).check_for_updates()
         except Exception as exc:
             message = (f'程序更新检查失败（{app_error}）\n曲库更新检查失败（{exc}）'
@@ -848,6 +955,37 @@ class MainWindow(QMainWindow):
     def _on_score_double_clicked(self, item: QListWidgetItem) -> None:
         if self._item_path(item) is not None:
             self._start_play()
+
+    def _on_library_tab_changed(self, index: int):
+        self._favorites_only = index == self.library_tabs.indexOf(self.tab_favorites)
+        self._refresh_scores(self._selected_path())
+
+    def _on_score_clicked(self, item: QListWidgetItem) -> None:
+        artist = item.data(_SCORE_GROUP_ROLE)
+        if artist is not None:
+            self._toggle_group(artist)
+
+    def _toggle_group(self, artist: str) -> None:
+        if artist in self._collapsed_groups:
+            self._collapsed_groups.discard(artist)
+        else:
+            self._collapsed_groups.add(artist)
+        self._settings.setValue(_COLLAPSED_GROUPS_KEY, sorted(self._collapsed_groups))
+        self._settings.sync()
+        self._refresh_scores(self._selected_path())
+
+    def _toggle_favorite(self, path_value: str) -> None:
+        name = Path(path_value).name
+        if name in self._favorites:
+            self._favorites.discard(name)
+            action = '取消喜欢'
+        else:
+            self._favorites.add(name)
+            action = '标记为喜欢'
+        self._settings.setValue(_FAVORITES_KEY, sorted(self._favorites))
+        self._settings.sync()
+        self._refresh_scores(Path(path_value))
+        self._append_log(f'{action}：{name}')
 
     def _sync_mini_library(self):
         titles = []
@@ -1548,6 +1686,10 @@ class MainWindow(QMainWindow):
             if key[0] == path:
                 del self._score_cache[key]
         self._source_hashes.pop(path, None)
+        if path.name in self._favorites:
+            self._favorites.discard(path.name)
+            self._settings.setValue(_FAVORITES_KEY, sorted(self._favorites))
+            self._settings.sync()
         if self._pending_mini_score == path:
             self._pending_mini_score = None
         self._plan = None
@@ -1780,7 +1922,7 @@ class MainWindow(QMainWindow):
         self.btn_play.setEnabled(configurable and self._plan is not None and bool(self._plan[1]))
         self.btn_stop.setEnabled(active and not self._closing)
         self.btn_pause.setEnabled(not self._closing and self._state in ('playing', 'waiting_game', 'paused'))
-        for widget in (self.list_scores, self.btn_add, self.btn_delete, self.btn_refresh, self.btn_update,
+        for widget in (self.library_tabs, self.list_scores, self.btn_add, self.btn_delete, self.btn_refresh, self.btn_update,
                        self.edit_score_search, self.combo_score_source,
                        self.slider_speed, self.chk_auto_fit, self.chk_loop,
                        self.chk_foreground, self.edit_process):
