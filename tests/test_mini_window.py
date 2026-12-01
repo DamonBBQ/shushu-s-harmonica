@@ -92,6 +92,11 @@ class MiniWindowTest(unittest.TestCase):
             ))
         midi.save(path)
 
+    def write_score(self, name: str) -> Path:
+        path = self.scores_dir / name
+        path.write_text(f'TITLE={path.stem}\nBPM=60\n1-- 2', encoding='utf-8')
+        return path
+
     def choose_song(self, row):
         mini = self.window._mini
         mini.findChild(QPushButton, 'miniChoose').click()
@@ -213,6 +218,91 @@ class MiniWindowTest(unittest.TestCase):
         window.edit_score_search.clear()
         window.combo_score_source.setCurrentIndex(0)
         self.assertEqual(window.list_scores.count(), 3)
+
+    def test_artist_folder_groups_three_songs_and_filters_inside_it(self):
+        window = self.window
+        for name in ('七里香 - 周杰伦.txt', '晴天 - 周杰伦.txt', '安静{周杰伦}.txt'):
+            self.write_score(name)
+        window._refresh_scores()
+
+        self.assertEqual(window.list_scores.count(), 7)
+        header = window.list_scores.item(3)
+        self.assertEqual(header.text(), '▾ 周杰伦（3 首）')
+        self.assertEqual(header.data(main_window._SCORE_GROUP_ROLE), '周杰伦')
+        self.assertFalse(header.flags() & Qt.ItemIsSelectable)
+        self.assertIsNone(window._item_path(header))
+        with patch.object(window, '_start_play') as start_play:
+            window._on_score_double_clicked(header)
+        start_play.assert_not_called()
+
+        mini_library = window._mini.findChild(QListWidget, 'miniScoreList')
+        self.assertEqual(mini_library.count(), 7)
+        self.assertEqual(mini_library.item(3).text(), header.text())
+        self.assertFalse(mini_library.item(3).flags() & Qt.ItemIsSelectable)
+        target = Path(window.list_scores.item(4).data(Qt.UserRole))
+        window.btn_mini.click()
+        self.choose_song(4)
+        self.wait_for(lambda: window._selected_path() == target and window.btn_play.isEnabled())
+
+        window.edit_score_search.setText('周杰伦')
+        self.assertEqual(window.list_scores.count(), 4)
+        self.assertEqual(window.list_scores.item(0).data(main_window._SCORE_GROUP_ROLE), '周杰伦')
+        self.assertEqual(mini_library.count(), 4)
+        window.edit_score_search.setText('晴天')
+        self.assertEqual(window.list_scores.count(), 2)
+        self.assertEqual(window.list_scores.item(0).text(), '▾ 周杰伦（3 首）')
+        self.assertEqual(window._selected_path(), self.scores_dir / '晴天 - 周杰伦.txt')
+
+    def test_artist_folder_disappears_after_deleting_below_threshold(self):
+        window = self.window
+        paths = [
+            self.write_score(name)
+            for name in ('七里香 - 周杰伦.txt', '晴天 - 周杰伦.txt', '安静{周杰伦}.txt')
+        ]
+        window._refresh_scores()
+        window.list_scores.setCurrentItem(window.list_scores.item(4))
+        self.wait_for(lambda: window._plan is not None and not window._score_loading)
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+            window.btn_delete.click()
+
+        self.assertFalse(paths[0].exists())
+        self.assertEqual(window.list_scores.count(), 5)
+        self.assertFalse(any(
+            window.list_scores.item(row).data(main_window._SCORE_GROUP_ROLE) is not None
+            for row in range(window.list_scores.count())
+        ))
+        mini_library = window._mini.findChild(QListWidget, 'miniScoreList')
+        self.assertEqual(mini_library.count(), 5)
+        self.assertTrue(all(
+            mini_library.item(row).data(Qt.UserRole) is not None
+            for row in range(mini_library.count())
+        ))
+
+    def test_importing_third_song_creates_artist_folder_and_selects_new_path(self):
+        window = self.window
+        self.write_score('七里香 - 周杰伦.txt')
+        self.write_score('晴天 - 周杰伦.txt')
+        window._refresh_scores()
+        self.assertFalse(any(
+            window.list_scores.item(row).data(main_window._SCORE_GROUP_ROLE) is not None
+            for row in range(window.list_scores.count())
+        ))
+
+        incoming = self.scores_dir / 'incoming'
+        incoming.mkdir()
+        source = incoming / '安静{周杰伦}.txt'
+        source.write_text('TITLE=安静\nBPM=60\n1-- 2', encoding='utf-8')
+        window._import_scores([source])
+
+        destination = self.scores_dir / source.name
+        self.assertEqual(window._selected_path(), destination)
+        self.assertEqual(window.list_scores.currentItem().data(Qt.UserRole), str(destination))
+        self.assertEqual(window.list_scores.count(), 7)
+        self.assertEqual(window.list_scores.item(3).text(), '▾ 周杰伦（3 首）')
+        mini_library = window._mini.findChild(QListWidget, 'miniScoreList')
+        self.assertEqual(mini_library.count(), 7)
+        self.assertEqual(mini_library.currentRow(), window.list_scores.currentRow())
 
     def test_delete_local_score_requires_confirmation_and_clears_cached_state(self):
         window = self.window

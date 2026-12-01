@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 
 from PySide6.QtCore import QObject, QPoint, QSettings, QSignalBlocker, QStandardPaths, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QKeySequence, QShortcut
+from PySide6.QtGui import QBrush, QColor, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -65,7 +65,7 @@ from core.midi_preprocess import (
     preprocess_midi,
     sha256_file,
 )
-from core.score import SCORE_SUFFIXES, is_midi_path, load_score
+from core.score import SCORE_SUFFIXES, assign_score_artists, is_midi_path, load_score
 from core.updater import ScoreUpdater, UpdateError
 from core.version import __version__
 from ui.mini_window import DEFAULT_OPACITY, MAX_OPACITY, MIN_OPACITY, MiniWindow
@@ -79,6 +79,7 @@ else:
 _ACTIVE_STATES = ('countdown', 'playing', 'paused', 'waiting_game')
 _SCORE_SUFFIXES = SCORE_SUFFIXES
 _SCORE_SOURCE_ROLE = Qt.UserRole + 1
+_SCORE_GROUP_ROLE = Qt.UserRole + 2
 _SONG_PREFERENCES_KEY = 'playback/songPreferences'
 _DEFAULT_SPEED_PERCENT = 100
 _DEFAULT_TRANSPOSE = 0
@@ -222,7 +223,7 @@ class MainWindow(QMainWindow):
         self.list_scores.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_scores.customContextMenuRequested.connect(self._show_library_menu)
         self.list_scores.currentItemChanged.connect(self._on_score_selected)
-        self.list_scores.itemDoubleClicked.connect(lambda *_: self._start_play())
+        self.list_scores.itemDoubleClicked.connect(self._on_score_double_clicked)
         self._delete_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self.list_scores)
         self._delete_shortcut.setAutoRepeat(False)
         self._delete_shortcut.activated.connect(self._delete_selected_score)
@@ -255,9 +256,9 @@ class MainWindow(QMainWindow):
         filters.setSpacing(6)
         self.edit_score_search = QLineEdit()
         self.edit_score_search.setObjectName('scoreSearch')
-        self.edit_score_search.setPlaceholderText('搜索歌曲或文件名')
+        self.edit_score_search.setPlaceholderText('搜索歌曲、歌手或文件名')
         self.edit_score_search.setClearButtonEnabled(True)
-        self.edit_score_search.setToolTip('按歌曲名或文件名搜索；不区分大小写')
+        self.edit_score_search.setToolTip('按歌曲名、歌手或文件名搜索；不区分大小写')
         self.edit_score_search.textChanged.connect(lambda _: self._refresh_scores())
         self.combo_score_source = QComboBox()
         self.combo_score_source.setObjectName('scoreSourceFilter')
@@ -554,12 +555,15 @@ class MainWindow(QMainWindow):
             self._append_log(f'读取曲库失败：{exc}')
             files = []
 
+        artists = assign_score_artists(path.name for path in files)
+        artist_counts = Counter(artists.values())
         query = self.edit_score_search.text().strip().casefold()
         source_filter = self.combo_score_source.currentData()
         visible_files = [
             path for path in files
             if (source_filter == 'all' or self._score_source(path) == source_filter)
-            and (not query or query in path.stem.casefold() or query in path.name.casefold())
+            and (not query or query in path.stem.casefold() or query in path.name.casefold()
+                 or query in artists.get(path.name, '').casefold())
         ]
         git_count = sum(self._score_source(path) == 'git' for path in files)
         local_count = len(files) - git_count
@@ -574,22 +578,61 @@ class MainWindow(QMainWindow):
         )
 
         stems = Counter(path.stem.casefold() for path in files)
+
+        def add_song(path: Path, grouped: bool = False) -> QListWidgetItem:
+            source = self._score_source(path)
+            badge = 'Git' if source == 'git' else '本地'
+            title = path.name if stems[path.stem.casefold()] > 1 else path.stem
+            prefix = '    ' if grouped else ''
+            item = QListWidgetItem(f'{prefix}[{badge}] {title}')
+            item.setData(Qt.UserRole, str(path))
+            item.setData(_SCORE_SOURCE_ROLE, source)
+            item.setToolTip(f'{self._source_name(source)}曲目\n{path}')
+            self.list_scores.addItem(item)
+            return item
+
+        def add_artist_group(artist: str, paths: list[Path]) -> None:
+            total = artist_counts[artist]
+            header = QListWidgetItem(f'▾ {artist}（{total} 首）')
+            header.setData(_SCORE_GROUP_ROLE, artist)
+            header.setFlags(header.flags() & ~Qt.ItemIsSelectable)
+            font = header.font()
+            font.setBold(True)
+            header.setFont(font)
+            header.setForeground(QBrush(QColor('#DFEAF8')))
+            header.setBackground(QBrush(QColor('#20334C')))
+            header.setToolTip(f'歌手分组 · 共 {total} 首\n当前显示 {len(paths)} 首')
+            self.list_scores.addItem(header)
+            for path in paths:
+                add_song(path, grouped=True)
+
         with QSignalBlocker(self.list_scores):
             self.list_scores.clear()
-            selected_row = 0
+            selected_item = None
+            grouped: dict[str, list[Path]] = {}
             for path in visible_files:
-                if path == selected:
-                    selected_row = self.list_scores.count()
-                source = self._score_source(path)
-                badge = 'Git' if source == 'git' else '本地'
-                title = path.name if stems[path.stem.casefold()] > 1 else path.stem
-                item = QListWidgetItem(f'[{badge}] {title}')
-                item.setData(Qt.UserRole, str(path))
-                item.setData(_SCORE_SOURCE_ROLE, source)
-                item.setToolTip(f'{self._source_name(source)}曲目\n{path}')
-                self.list_scores.addItem(item)
-            if visible_files:
-                self.list_scores.setCurrentRow(selected_row)
+                artist = artists.get(path.name)
+                if artist is None:
+                    item = add_song(path)
+                    if path == selected:
+                        selected_item = item
+                else:
+                    grouped.setdefault(artist, []).append(path)
+            for artist in sorted(grouped, key=str.casefold):
+                paths = sorted(grouped[artist], key=lambda path: path.name.lower())
+                add_artist_group(artist, paths)
+                for path in paths:
+                    if path == selected:
+                        selected_item = self.list_scores.item(self.list_scores.count() - len(paths)
+                                                              + paths.index(path))
+            if selected_item is None:
+                selected_item = next(
+                    (self.list_scores.item(row) for row in range(self.list_scores.count())
+                     if self.list_scores.item(row).data(Qt.UserRole) is not None),
+                    None,
+                )
+            if selected_item is not None:
+                self.list_scores.setCurrentItem(selected_item)
         self._sync_mini_library()
         self._restore_song_preferences()
         self._update_info()
@@ -773,27 +816,34 @@ class MainWindow(QMainWindow):
         self._update_controls()
         QMessageBox.warning(self, '更新失败', message)
 
+    @staticmethod
+    def _item_path(item: QListWidgetItem | None) -> Path | None:
+        value = item.data(Qt.UserRole) if item is not None else None
+        return Path(value) if value else None
+
     def _selected_path(self) -> Path | None:
-        item = self.list_scores.currentItem()
-        if item is None:
-            return None
-        return Path(item.data(Qt.UserRole))
+        return self._item_path(self.list_scores.currentItem())
+
+    def _on_score_double_clicked(self, item: QListWidgetItem) -> None:
+        if self._item_path(item) is not None:
+            self._start_play()
 
     def _sync_mini_library(self):
-        paths = [Path(self.list_scores.item(row).data(Qt.UserRole))
-                 for row in range(self.list_scores.count())]
-        stems = Counter(path.stem.casefold() for path in paths)
         titles = []
-        for path in paths:
-            badge = 'Git' if self._score_source(path) == 'git' else '本地'
-            title = path.name if stems[path.stem.casefold()] > 1 else path.stem
-            titles.append(f'[{badge}] {title}')
-        self._mini.set_library(titles, self.list_scores.currentRow())
+        group_rows = set()
+        for row in range(self.list_scores.count()):
+            item = self.list_scores.item(row)
+            titles.append(item.text())
+            if item.data(_SCORE_GROUP_ROLE) is not None:
+                group_rows.add(row)
+        self._mini.set_library(titles, self.list_scores.currentRow(), group_rows=group_rows)
 
     def _select_mini_score(self, row: int):
         if self._closing or not 0 <= row < self.list_scores.count():
             return
-        target = Path(self.list_scores.item(row).data(Qt.UserRole))
+        target = self._item_path(self.list_scores.item(row))
+        if target is None:
+            return
         if self._pending_mini_score is not None:
             self._pending_mini_score = target
             return
@@ -812,7 +862,7 @@ class MainWindow(QMainWindow):
         if target is None or self._closing:
             return
         for row in range(self.list_scores.count()):
-            if Path(self.list_scores.item(row).data(Qt.UserRole)) == target:
+            if self._item_path(self.list_scores.item(row)) == target:
                 self.list_scores.setCurrentRow(row)
                 return
 
@@ -1726,7 +1776,7 @@ class MainWindow(QMainWindow):
             progress = '正在切换曲目…'
         self._mini.set_snapshot(
             title, self.lbl_state.text(), progress,
-            can_select=not self._closing and self.list_scores.count() > 0,
+            can_select=not self._closing and self._selected_path() is not None,
             can_play=self.btn_play.isEnabled(),
             can_pause=self.btn_pause.isEnabled(),
             can_stop=self.btn_stop.isEnabled(),

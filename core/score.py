@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
@@ -16,6 +18,15 @@ from .midi_preprocess import (
 SCORE_SUFFIXES = (*MIDI_SUFFIXES, '.txt')
 _NOTE_OFFSETS = (0, 2, 4, 5, 7, 9, 11)
 _TXT_TOKEN = re.compile(r'([b#^]*)([0-8i])(-*)', re.IGNORECASE)
+_ARTIST_GENERIC = re.compile(
+    r'三角洲|口琴|适配|演奏|单轨|单音|片段|副歌|简化|完整版|完美版|简洁版|调教|'
+    r'ff14|vocaloid|midi|^(?:版|伴奏|旋律|主旋律|独奏|合奏|精选|合集|改编|纯音乐)$',
+    re.IGNORECASE,
+)
+_ARTIST_BRACKETS = re.compile(
+    r'[【\[（(]([^【\[\]（）()]+)[】\]）)]|[\{｛]([^{}｛｝]+)[\}｝]'
+)
+_ARTIST_SUFFIX = re.compile(r'\s*(?:[\(（][^()（）]*[\)）]|\s+\d+)\s*$')
 
 
 @dataclass
@@ -55,6 +66,62 @@ def load_score(
 
 def is_midi_path(path: str | Path) -> bool:
     return Path(path).suffix.lower() in MIDI_SUFFIXES
+
+
+def score_artist_candidates(name: str) -> tuple[str, ...]:
+    stem = Path(name).stem.strip()
+    candidates: list[str] = []
+
+    def add(value: str) -> None:
+        value = _ARTIST_SUFFIX.sub('', value).strip(' \t-_—－·')
+        if (len(value) < 2 or len(value) > 24 or value.isdigit()
+                or _ARTIST_GENERIC.search(value) or value in candidates):
+            return
+        candidates.append(value)
+
+    for match in _ARTIST_BRACKETS.finditer(stem):
+        add(next(group for group in match.groups() if group is not None))
+
+    stem = _ARTIST_BRACKETS.sub('', stem).strip()
+    for separator in (' - ', '—', '－'):
+        if separator in stem:
+            left, right = stem.rsplit(separator, 1)
+            add(right)
+            add(left)
+            stem = right
+            break
+    else:
+        if '--' in stem:
+            left, right = stem.rsplit('--', 1)
+            add(right)
+            add(left)
+            stem = right
+        elif stem.count('-') == 1:
+            left, right = stem.split('-', 1)
+            add(right)
+            add(left)
+            stem = right
+
+    tokens = stem.split()
+    for size in range(1, min(3, len(tokens)) + 1):
+        if len(tokens) >= size:
+            add(' '.join(tokens[:size]))
+            add(' '.join(tokens[-size:]))
+    return tuple(candidates)
+
+
+def assign_score_artists(names: Iterable[str], minimum: int = 3) -> dict[str, str]:
+    unique_names = tuple(dict.fromkeys(names))
+    candidates = {name: score_artist_candidates(name) for name in unique_names}
+    counts = Counter(
+        artist for values in candidates.values() for artist in set(values)
+    )
+    assignments: dict[str, str] = {}
+    for name, values in candidates.items():
+        eligible = [artist for artist in values if counts[artist] >= minimum]
+        if eligible:
+            assignments[name] = max(eligible, key=counts.__getitem__)
+    return assignments
 
 
 def load_midi(

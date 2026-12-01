@@ -10,7 +10,15 @@ import mido
 
 from core.mapping import build_play_notes, to_action
 from core.midi_preprocess import MidiPreprocessOptions
-from core.score import SCORE_SUFFIXES, ScoreEvent, load_midi, load_score, load_txt
+from core.score import (
+    SCORE_SUFFIXES,
+    ScoreEvent,
+    assign_score_artists,
+    load_midi,
+    load_score,
+    load_txt,
+    score_artist_candidates,
+)
 from core.updater import RemoteScore, ScoreUpdater, UpdateError, git_blob_sha
 
 
@@ -114,6 +122,48 @@ class ScoreTests(unittest.TestCase):
                 self.assertEqual(len(notes), 1)
                 note = notes[0]
                 self.assertEqual((note.key_index, note.shift, note.sharp), to_action(pitch))
+
+
+class ScoreArtistTests(unittest.TestCase):
+    def test_common_filename_formats_group_the_same_artist(self):
+        names = (
+            '【FF14】七里香 - 周杰伦.mid',
+            '周杰伦 枫 单轨调.mid',
+            '安静{周杰伦}.mid',
+            '搁浅-周杰伦.mid',
+            '花海--周杰伦.mid',
+            '晴天 - 周杰伦.mid',
+        )
+        self.assertEqual(assign_score_artists(names), {name: '周杰伦' for name in names})
+
+    def test_artist_needs_at_least_three_scores(self):
+        names = ('七里香 - 周杰伦.mid', '晴天 - 周杰伦.mid', '遇见 - 孙燕姿.mid')
+        self.assertEqual(assign_score_artists(names), {})
+
+    def test_prefix_suffix_and_braced_names_group_existing_artist(self):
+        names = (
+            '【FF14】我怀念的 - 孙燕姿.mid',
+            '孙燕姿 绿光 单轨 适合调教.mid',
+            '孙燕姿-逆光.mid',
+            '第一天 孙燕姿.mid',
+            '遇见-孙燕姿.mid',
+        )
+        self.assertEqual(assign_score_artists(names), {name: '孙燕姿' for name in names})
+
+    def test_generic_library_labels_do_not_become_artists(self):
+        names = (
+            '三角洲口琴-后来（片段）.mid',
+            '三角洲适配-父亲.mid',
+            '三角洲行动守夜人口琴-光辉岁月(片段).mid',
+        )
+        self.assertEqual(assign_score_artists(names), {})
+
+    def test_collaboration_and_version_suffix_are_cleaned(self):
+        candidates = score_artist_candidates(
+            '打上花火 - DAOKO×米津玄师（三角洲口琴适配版）.mid'
+        )
+        self.assertIn('DAOKO×米津玄师', candidates)
+        self.assertNotIn('DAOKO×米津玄师（三角洲口琴适配版）', candidates)
 
 
 class PlaybackPlanTests(unittest.TestCase):

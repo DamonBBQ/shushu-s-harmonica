@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QHideEvent, QMouseEvent, QResizeEvent, QScreen
+from PySide6.QtGui import QBrush, QColor, QCloseEvent, QGuiApplication, QHideEvent, QMouseEvent, QResizeEvent, QScreen
 from PySide6.QtWidgets import (
     QAbstractItemView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy,
     QSlider, QVBoxLayout, QWidget,
@@ -56,6 +56,7 @@ class MiniWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._pause_action = False
         self._library_titles: list[str] = []
+        self._library_signature: tuple[tuple[str, ...], tuple[int, ...]] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
@@ -164,16 +165,38 @@ class MiniWindow(QWidget):
             action_text = '继续' if state == 'paused' else '暂停'
         self._action.setText(action_text)
 
-    def set_library(self, titles: list[str], selected_row: int) -> None:
-        if titles != self._library_titles:
+    def set_library(self, titles: list[str], selected_row: int, *,
+                    group_rows: set[int] | None = None) -> None:
+        groups = set(group_rows or ())
+        signature = (tuple(titles), tuple(sorted(groups)))
+        if signature != self._library_signature:
+            self._library_signature = signature
             self._library_titles = titles.copy()
             self._library.clear()
-            self._library.addItems(titles)
+            for row, title in enumerate(titles):
+                item = QListWidgetItem(title)
+                if row in groups:
+                    item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                    item.setForeground(QBrush(QColor('#DFEAF8')))
+                    item.setBackground(QBrush(QColor('#20334C')))
+                else:
+                    item.setData(Qt.UserRole, row)
+                self._library.addItem(item)
             if titles:
                 self._library.ensurePolished()
                 row_height = self._library.sizeHintForRow(0)
                 self._library.setFixedHeight(min(168, row_height * min(5, len(titles)) + 14))
-        self._library.setCurrentRow(selected_row)
+        selected_item = self._library.item(selected_row) if 0 <= selected_row < len(titles) else None
+        if selected_item is not None and selected_item.data(Qt.UserRole) is None:
+            selected_item = next(
+                (self._library.item(row) for row in range(self._library.count())
+                 if self._library.item(row).data(Qt.UserRole) is not None),
+                None,
+            )
+        self._library.setCurrentItem(selected_item)
 
     def _set_picker_visible(self, visible: bool) -> None:
         self._choose.setChecked(visible)
@@ -189,9 +212,11 @@ class MiniWindow(QWidget):
                 self._move_onto_screen(self.pos(), screen)
 
     def _on_score_clicked(self, item: QListWidgetItem) -> None:
-        row = self._library.row(item)
+        row = item.data(Qt.UserRole)
+        if row is None:
+            return
         self._set_picker_visible(False)
-        self.score_selected.emit(row)
+        self.score_selected.emit(int(row))
 
     def set_opacity(self, percent: int) -> None:
         value = min(MAX_OPACITY, max(MIN_OPACITY, int(percent)))
