@@ -23,7 +23,16 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QCursor, QKeySequence, QPainter, QShortcut
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -47,6 +56,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyle,
     QStyleOptionViewItem,
     QStyledItemDelegate,
     QTabWidget,
@@ -103,6 +113,12 @@ _COLLAPSED_GROUPS_KEY = 'library/collapsedGroups'
 _DEFAULT_SPEED_PERCENT = 100
 _DEFAULT_TRANSPOSE = 0
 
+
+def _favorite_key(value: str | Path) -> str:
+    """收藏统一用文件名（忽略大小写），兼容旧版本可能保存的完整路径。"""
+    return Path(value).name.casefold()
+
+
 _STATE_TEXT = {
     'idle': '空闲',
     'countdown': '准备中…',
@@ -137,7 +153,25 @@ class _ScoreListDelegate(QStyledItemDelegate):
 
     @staticmethod
     def _heart_rect(option: QStyleOptionViewItem) -> QRect:
-        return QRect(option.rect.right() - 34, option.rect.top(), 30, option.rect.height())
+        # 留出右侧滚动条和行内边距，避免按钮被裁切或被长歌名压住。
+        return QRect(option.rect.right() - 40, option.rect.top(), 34, option.rect.height())
+
+    @staticmethod
+    def _draw_heart(painter: QPainter, rect: QRect, liked: bool) -> None:
+        cx = rect.center().x()
+        cy = rect.center().y() + 1
+        size = min(rect.width(), rect.height()) * 0.36
+        path = QPainterPath()
+        path.moveTo(cx, cy + size * 0.65)
+        path.cubicTo(cx - size * 1.5, cy - size * 0.15,
+                     cx - size * 0.6, cy - size * 1.15,
+                     cx, cy - size * 0.35)
+        path.cubicTo(cx + size * 0.6, cy - size * 1.15,
+                     cx + size * 1.5, cy - size * 0.15,
+                     cx, cy + size * 0.65)
+        painter.setPen(QPen(QColor('#FF6F9C') if liked else QColor('#9FB2C9'), 1.5))
+        painter.setBrush(QColor('#FF5C8A') if liked else Qt.NoBrush)
+        painter.drawPath(path)
 
     def paint(
         self,
@@ -149,12 +183,19 @@ class _ScoreListDelegate(QStyledItemDelegate):
         if index.data(_SCORE_GROUP_ROLE) is not None or not index.data(Qt.UserRole):
             return
         liked = bool(index.data(_SCORE_FAVORITE_ROLE))
+        rect = self._heart_rect(option)
         painter.save()
-        painter.setPen(QColor('#F06292') if liked else QColor('#7E93AD'))
-        font = painter.font()
-        font.setPointSize(font.pointSize() + 3)
-        painter.setFont(font)
-        painter.drawText(self._heart_rect(option), Qt.AlignCenter, '♥' if liked else '♡')
+        painter.setRenderHint(QPainter.Antialiasing)
+        if option.state & QStyle.State_Selected:
+            background = QColor('#284565')
+        elif option.state & QStyle.State_MouseOver:
+            background = QColor('#1C2C42')
+        else:
+            background = QColor('#142236')
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(background)
+        painter.drawRoundedRect(rect.adjusted(2, 3, -2, -3), 7, 7)
+        self._draw_heart(painter, rect, liked)
         painter.restore()
 
     def editorEvent(
@@ -227,7 +268,13 @@ class MainWindow(QMainWindow):
         self._pending_mini_score: Path | None = None
         self._settings = QSettings('DamonBBQ', 'shushu-s-harmonica')
         self._managed_scores: set[str] = set()
-        self._favorites: set[str] = set(self._read_settings_list(_FAVORITES_KEY))
+        saved_favorites = self._read_settings_list(_FAVORITES_KEY)
+        self._favorites: set[str] = {
+            key for value in saved_favorites if (key := _favorite_key(value))
+        }
+        if set(saved_favorites) != self._favorites:
+            self._settings.setValue(_FAVORITES_KEY, sorted(self._favorites))
+            self._settings.sync()
         self._collapsed_groups: set[str] = set(self._read_settings_list(_COLLAPSED_GROUPS_KEY))
         self._favorites_only = False
         self._empty_library_text = '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
@@ -476,7 +523,7 @@ class MainWindow(QMainWindow):
         self.spin_transpose.setRange(-12, 12)
         self.spin_transpose.setValue(_DEFAULT_TRANSPOSE)
         self.spin_transpose.setSuffix(' 半音')
-        self.spin_transpose.setToolTip('手动移调按当前曲目自动保存，下次选择时恢复')
+        self.spin_transpose.setToolTip('手动移调按当前曲目自动保存；TXT 与 MIDI 均可用，下次选择时恢复')
         self.spin_transpose.valueChanged.connect(self._on_transpose_changed)
         transpose_label.setBuddy(self.spin_transpose)
         self.spin_transpose.setAccessibleName(transpose_label.text())
@@ -653,20 +700,21 @@ class MainWindow(QMainWindow):
         visible_files = [
             path for path in files
             if (source_filter == 'all' or self._score_source(path) == source_filter)
-            and (not self._favorites_only or path.name in self._favorites)
+            and (not self._favorites_only or _favorite_key(path) in self._favorites)
             and (not query or query in path.stem.casefold() or query in path.name.casefold()
                  or query in artists.get(path.name, '').casefold())
         ]
         git_count = sum(self._score_source(path) == 'git' for path in files)
         local_count = len(files) - git_count
+        favorite_count = sum(_favorite_key(path) in self._favorites for path in files)
         summary = (f'共 {len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}'
                    if len(visible_files) == len(files)
                    else f'显示 {len(visible_files)}/{len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
-        self.lbl_library_summary.setText(f'{summary} · 喜欢 {len(self._favorites)}')
+        self.lbl_library_summary.setText(f'{summary} · 喜欢 {favorite_count}')
         if self._favorites_only:
             self._empty_library_text = (
                 '还没有喜欢的歌曲，点击歌曲右侧的爱心即可收藏'
-                if not self._favorites else '当前筛选没有匹配的收藏曲目，请调整搜索或来源筛选')
+                if not favorite_count else '当前筛选没有匹配的收藏曲目，请调整搜索或来源筛选')
         else:
             self._empty_library_text = (
                 '曲库为空，可新增歌曲或拖入 MIDI 和简谱 TXT'
@@ -680,21 +728,22 @@ class MainWindow(QMainWindow):
             badge = 'Git' if source == 'git' else '本地'
             title = path.name if stems[path.stem.casefold()] > 1 else path.stem
             prefix = '    ' if grouped else ''
-            liked = path.name in self._favorites
+            liked = _favorite_key(path) in self._favorites
             item = QListWidgetItem(f'{prefix}[{badge}] {title}')
             item.setData(Qt.UserRole, str(path))
             item.setData(_SCORE_SOURCE_ROLE, source)
             item.setData(_SCORE_FAVORITE_ROLE, liked)
             item.setToolTip(
                 f'{self._source_name(source)}曲目\n{path}\n'
-                f'{"取消喜欢" if liked else "点击爱心标记为喜欢"}')
+                f'{"已喜欢，点击爱心取消" if liked else "点击爱心标记为喜欢"}')
             self.list_scores.addItem(item)
             return item
 
         def add_artist_group(artist: str, paths: list[Path]) -> None:
             total = artist_counts[artist]
             count = str(total) if len(paths) == total else f'{len(paths)}/{total}'
-            collapsed = artist in self._collapsed_groups
+            # 收藏页必须展开所有分组，否则收藏歌曲可能被折叠状态藏起来。
+            collapsed = artist in self._collapsed_groups and not self._favorites_only
             arrow = '▸' if collapsed else '▾'
             header = QListWidgetItem(f'{arrow} {artist}（{count} 首）')
             header.setData(_SCORE_GROUP_ROLE, artist)
@@ -722,7 +771,7 @@ class MainWindow(QMainWindow):
             for artist in sorted(grouped, key=str.casefold):
                 paths = sorted(grouped[artist], key=lambda path: path.name.lower())
                 add_artist_group(artist, paths)
-                if artist in self._collapsed_groups:
+                if artist in self._collapsed_groups and not self._favorites_only:
                     continue
                 for path in paths:
                     item = add_song(path, grouped=True)
@@ -957,6 +1006,10 @@ class MainWindow(QMainWindow):
             self._start_play()
 
     def _on_library_tab_changed(self, index: int):
+        page = self.library_tabs.widget(index)
+        if page is not None and self.list_scores.parentWidget() is not page:
+            page.layout().addWidget(self.list_scores)
+            self.list_scores.show()
         self._favorites_only = index == self.library_tabs.indexOf(self.tab_favorites)
         self._refresh_scores(self._selected_path())
 
@@ -975,16 +1028,18 @@ class MainWindow(QMainWindow):
         self._refresh_scores(self._selected_path())
 
     def _toggle_favorite(self, path_value: str) -> None:
-        name = Path(path_value).name
-        if name in self._favorites:
-            self._favorites.discard(name)
+        path = Path(path_value)
+        name = path.name
+        key = _favorite_key(path)
+        if key in self._favorites:
+            self._favorites.discard(key)
             action = '取消喜欢'
         else:
-            self._favorites.add(name)
+            self._favorites.add(key)
             action = '标记为喜欢'
         self._settings.setValue(_FAVORITES_KEY, sorted(self._favorites))
         self._settings.sync()
-        self._refresh_scores(Path(path_value))
+        self._refresh_scores(path)
         self._append_log(f'{action}：{name}')
 
     def _sync_mini_library(self):
@@ -1092,7 +1147,7 @@ class MainWindow(QMainWindow):
         try:
             notes, applied, dropped = build_play_notes(
                 score.events,
-                0 if midi_file else self.spin_transpose.value(),
+                self.spin_transpose.value(),
                 self.chk_auto_fit.isChecked(),
                 speed=speed,
                 octave_only=midi_file,
@@ -1102,7 +1157,7 @@ class MainWindow(QMainWindow):
             self.lbl_midi_hint.setText('')
             return
         self._plan = (score, notes, applied, dropped)
-        pitch_label = f'整体八度 {applied:+d} 半音' if midi_file else f'移调 {applied:+d} 半音'
+        pitch_label = f'移调 {applied:+d} 半音'
         parts = [f'可演奏 {len(notes)}/{len(score.events)} 音',
                  f'时长 {score.length / speed:.1f}s', pitch_label]
         if dropped:
@@ -1686,8 +1741,9 @@ class MainWindow(QMainWindow):
             if key[0] == path:
                 del self._score_cache[key]
         self._source_hashes.pop(path, None)
-        if path.name in self._favorites:
-            self._favorites.discard(path.name)
+        favorite_key = _favorite_key(path)
+        if favorite_key in self._favorites:
+            self._favorites.discard(favorite_key)
             self._settings.setValue(_FAVORITES_KEY, sorted(self._favorites))
             self._settings.sync()
         if self._pending_mini_score == path:
@@ -1869,7 +1925,7 @@ class MainWindow(QMainWindow):
         self._on_state('countdown')
         self._append_log('仅测试模式：只走时间轴' if dry else '已启用 Windows 输入后端（SendInput）')
         midi_file = score.midi_analysis is not None
-        pitch_label = '整体八度' if midi_file else '移调'
+        pitch_label = '移调'
         summary = (f'开始演奏《{score.name}》 · {len(notes)} 个音 · {pitch_label} {applied:+d} 半音'
                    f' · 速度 {self.slider_speed.value()}%')
         if dropped:
@@ -1929,9 +1985,7 @@ class MainWindow(QMainWindow):
             widget.setEnabled(configurable)
         selected_path = self._selected_path()
         self.btn_delete.setEnabled(configurable and selected_path is not None and not self._score_loading)
-        self.spin_transpose.setEnabled(configurable and not (
-            selected_path is not None and is_midi_path(selected_path)
-        ))
+        self.spin_transpose.setEnabled(configurable)
         self.chk_dry.setEnabled(configurable and sys.platform == 'win32')
         has_midi = self._current_midi_analysis() is not None
         self.btn_midi.setEnabled(configurable and has_midi)

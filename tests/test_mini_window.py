@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import mido
 
-from PySide6.QtCore import QPoint, QSettings, Qt
+from PySide6.QtCore import QPoint, QRect, QSettings, Qt
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QListWidget, QMessageBox, QPushButton, QSlider
 
@@ -327,6 +327,30 @@ class MiniWindowTest(unittest.TestCase):
         self.assertTrue(expanded_header.text().startswith('▾'))
         self.assertNotIn('周杰伦', window._collapsed_groups)
 
+    def test_favorites_tab_expands_collapsed_artist_group(self):
+        window = self.window
+        for name in ('七里香 - 周杰伦.txt', '晴天 - 周杰伦.txt', '安静{周杰伦}.txt'):
+            self.write_score(name)
+        window._refresh_scores()
+        target = self.scores_dir / '晴天 - 周杰伦.txt'
+        window._toggle_favorite(str(target))
+        header = next(
+            window.list_scores.item(row)
+            for row in range(window.list_scores.count())
+            if window.list_scores.item(row).data(main_window._SCORE_GROUP_ROLE) == '周杰伦')
+        window._on_score_clicked(header)
+        self.assertIn('周杰伦', window._collapsed_groups)
+
+        window.library_tabs.setCurrentIndex(1)
+        self.assertTrue(window.list_scores.isVisible())
+        self.assertEqual(window.list_scores.count(), 2)
+        self.assertEqual(window.list_scores.item(0).text(), '▾ 周杰伦（1/3 首）')
+        self.assertEqual(window._item_path(window.list_scores.item(1)), target)
+
+        window.library_tabs.setCurrentIndex(0)
+        self.assertEqual(window.list_scores.count(), 4)
+        self.assertEqual(window.list_scores.item(3).text(), '▸ 周杰伦（3 首）')
+
     def test_favorite_toggle_filters_favorites_tab_and_persists(self):
         window = self.window
         target = self.scores_dir / 'b.txt'
@@ -341,6 +365,8 @@ class MiniWindowTest(unittest.TestCase):
 
         window.library_tabs.setCurrentIndex(1)
         self.assertTrue(window._favorites_only)
+        self.assertIs(window.list_scores.parentWidget(), window.tab_favorites)
+        self.assertTrue(window.list_scores.isVisible())
         self.assertEqual(window.list_scores.count(), 1)
         self.assertEqual(window._selected_path(), target)
 
@@ -350,7 +376,42 @@ class MiniWindowTest(unittest.TestCase):
         self.assertIn('还没有喜欢的歌曲', window.lbl_info.text())
 
         window.library_tabs.setCurrentIndex(0)
+        self.assertIs(window.list_scores.parentWidget(), window.tab_all)
+        self.assertTrue(window.list_scores.isVisible())
         self.assertEqual(window.list_scores.count(), 3)
+
+    def test_legacy_full_path_favorite_is_normalized(self):
+        settings = QSettings(self.settings_path, QSettings.IniFormat)
+        settings.setValue(
+            main_window._FAVORITES_KEY,
+            [str(self.scores_dir / 'b.txt')],
+        )
+        settings.sync()
+        window = self.open_window()
+        self.assertEqual(window._favorites, {'b.txt'})
+        item = next(
+            window.list_scores.item(row) for row in range(window.list_scores.count())
+            if window._item_path(window.list_scores.item(row)) == self.scores_dir / 'b.txt')
+        self.assertTrue(item.data(main_window._SCORE_FAVORITE_ROLE))
+
+    def test_favorite_repeated_toggle_stays_consistent(self):
+        window = self.window
+        target = self.scores_dir / 'b.txt'
+        for _ in range(3):
+            window._toggle_favorite(str(target))
+        self.assertEqual(window._favorites, {'b.txt'})
+        self.assertEqual(len(window._favorites), 1)
+        item = next(
+            window.list_scores.item(row) for row in range(window.list_scores.count())
+            if window._item_path(window.list_scores.item(row)) == target)
+        self.assertTrue(item.data(main_window._SCORE_FAVORITE_ROLE))
+
+        window._toggle_favorite(str(target))
+        self.assertEqual(window._favorites, set())
+        item = next(
+            window.list_scores.item(row) for row in range(window.list_scores.count())
+            if window._item_path(window.list_scores.item(row)) == target)
+        self.assertFalse(item.data(main_window._SCORE_FAVORITE_ROLE))
 
     def test_heart_click_in_delegate_toggles_favorite(self):
         window = self.window
@@ -359,11 +420,29 @@ class MiniWindowTest(unittest.TestCase):
             row for row in range(window.list_scores.count())
             if window._item_path(window.list_scores.item(row)) == target)
         rect = window.list_scores.visualItemRect(window.list_scores.item(row))
+        heart_rect = QRect(rect.right() - 40, rect.top(), 34, rect.height())
+        self.assertTrue(heart_rect.isValid())
+        self.assertLessEqual(heart_rect.right(), window.list_scores.viewport().width())
         QTest.mouseClick(
             window.list_scores.viewport(), Qt.LeftButton,
             pos=QPoint(rect.right() - 12, rect.center().y()))
         self.assertIn('c.txt', window._favorites)
         self.assertTrue(window._settings.value(main_window._FAVORITES_KEY))
+
+        item = next(
+            window.list_scores.item(index) for index in range(window.list_scores.count())
+            if window._item_path(window.list_scores.item(index)) == target)
+        self.assertTrue(item.data(main_window._SCORE_FAVORITE_ROLE))
+        self.assertIn('已喜欢', item.toolTip())
+
+        window.library_tabs.setCurrentIndex(1)
+        self.assertTrue(window.list_scores.isVisible())
+        self.assertIs(window.list_scores.parentWidget(), window.tab_favorites)
+        self.assertEqual(window.list_scores.count(), 1)
+        self.assertEqual(window._selected_path(), target)
+
+        window._toggle_favorite(str(target))
+        self.assertNotIn('c.txt', window._favorites)
 
     def test_delete_local_score_requires_confirmation_and_clears_cached_state(self):
         window = self.window
@@ -646,7 +725,7 @@ class MiniWindowTest(unittest.TestCase):
         dialog.deleteLater()
         self.app.processEvents()
 
-    def test_midi_playback_uses_only_global_octave_fit(self):
+    def test_midi_playback_supports_manual_transpose_and_octave_fit(self):
         path = self.scores_dir / 'low-melody.mid'
         self.write_midi(path, variation=-36)
         cache = TemporaryDirectory()
@@ -656,16 +735,19 @@ class MiniWindowTest(unittest.TestCase):
         self.wait_for(lambda: self.window._plan is not None
                       and self.window._plan[0].midi_analysis is not None)
 
-        self.assertFalse(self.window.spin_transpose.isEnabled())
-        self.window.spin_transpose.setValue(7)
+        self.assertTrue(self.window.spin_transpose.isEnabled())
+        self.assertTrue(self.window.spin_transpose.isVisible())
         self.assertEqual(self.window._plan[2], 12)
         self.assertEqual(len(self.window._plan[1]), 8)
         self.assertTrue(self.window.btn_midi_adapt.isEnabled())
+        self.window.spin_transpose.setValue(7)
+        self.assertEqual(self.window._plan[2], 19)
+        self.assertEqual(len(self.window._plan[1]), 8)
         self.window.chk_auto_fit.setChecked(False)
-        self.assertEqual(self.window._plan[2], 0)
-        self.assertEqual(self.window._plan[1], [])
+        self.assertEqual(self.window._plan[2], 7)
+        self.assertEqual(len(self.window._plan[1]), 3)
         self.window.chk_auto_fit.setChecked(True)
-        self.assertEqual(self.window._plan[2], 12)
+        self.assertEqual(self.window._plan[2], 19)
 
     def test_midi_adapt_dialog_shows_analysis_and_octave_preview(self):
         path = self.scores_dir / 'adapt-preview.mid'
