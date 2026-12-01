@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import tempfile
 from dataclasses import dataclass
@@ -11,12 +10,12 @@ import mido
 
 from .mapping import OCTAVE_SHIFTS, RANGE_HIGH, RANGE_LOW, OctaveFit, fit_octave
 from .midi_preprocess import (
-    _MAX_MIDI_BYTES,
     _smpte_parameters,
     MidiAnalysisResult,
     MidiNoteEvent,
     MidiPreprocessOptions,
     preprocess_midi,
+    sha256_file,
 )
 
 
@@ -48,10 +47,7 @@ def export_harmonica_midi(
     if octave_shift is not None and octave_shift not in OCTAVE_SHIFTS:
         raise ValueError('八度摆位只能是 0、-12、+12、-24 或 +24 半音')
 
-    snapshot = source.read_bytes()
-    if len(snapshot) > _MAX_MIDI_BYTES:
-        raise ValueError('MIDI 文件超过 64 MiB 限制，请先拆分或精简后再导出')
-    source_hash = hashlib.sha256(snapshot).hexdigest()
+    source_hash = sha256_file(source, midi_limit=True)
     if analysis is None:
         analysis = preprocess_midi(
             source, options, cache_dir=cache_dir, source_sha256=source_hash,

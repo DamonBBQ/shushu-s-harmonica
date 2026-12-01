@@ -227,7 +227,7 @@ class MiniWindowTest(unittest.TestCase):
 
         self.assertEqual(window.list_scores.count(), 7)
         header = window.list_scores.item(3)
-        self.assertEqual(header.text(), '▾ 周杰伦（3 首）')
+        self.assertEqual(header.text(), '周杰伦（3 首）')
         self.assertEqual(header.data(main_window._SCORE_GROUP_ROLE), '周杰伦')
         self.assertFalse(header.flags() & Qt.ItemIsSelectable)
         self.assertIsNone(window._item_path(header))
@@ -250,7 +250,8 @@ class MiniWindowTest(unittest.TestCase):
         self.assertEqual(mini_library.count(), 4)
         window.edit_score_search.setText('晴天')
         self.assertEqual(window.list_scores.count(), 2)
-        self.assertEqual(window.list_scores.item(0).text(), '▾ 周杰伦（3 首）')
+        self.assertEqual(window.list_scores.item(0).text(), '周杰伦（1/3 首）')
+        self.assertEqual(mini_library.item(0).text(), '周杰伦（1/3 首）')
         self.assertEqual(window._selected_path(), self.scores_dir / '晴天 - 周杰伦.txt')
 
     def test_artist_folder_disappears_after_deleting_below_threshold(self):
@@ -299,7 +300,7 @@ class MiniWindowTest(unittest.TestCase):
         self.assertEqual(window._selected_path(), destination)
         self.assertEqual(window.list_scores.currentItem().data(Qt.UserRole), str(destination))
         self.assertEqual(window.list_scores.count(), 7)
-        self.assertEqual(window.list_scores.item(3).text(), '▾ 周杰伦（3 首）')
+        self.assertEqual(window.list_scores.item(3).text(), '周杰伦（3 首）')
         mini_library = window._mini.findChild(QListWidget, 'miniScoreList')
         self.assertEqual(mini_library.count(), 7)
         self.assertEqual(mini_library.currentRow(), window.list_scores.currentRow())
@@ -425,6 +426,39 @@ class MiniWindowTest(unittest.TestCase):
         self.window._import_scores([source])
         self.assertEqual(destination.read_bytes(), original)
         self.assertIn('未覆盖', self.window.txt_log.toPlainText())
+
+    def test_oversized_midi_is_neither_copied_nor_hashed(self):
+        incoming = self.scores_dir / 'incoming'
+        incoming.mkdir()
+        source = incoming / 'large.mid'
+        source.write_bytes(b'MThd' + b'x' * 20)
+        destination = self.scores_dir / source.name
+
+        with (patch('core.midi_preprocess._MAX_MIDI_BYTES', 8),
+              patch.object(main_window, 'sha256_file') as sha256_file):
+            self.window._import_scores([source])
+            self.assertFalse(destination.exists())
+            self.assertIn('超过 64 MiB', self.window.txt_log.toPlainText())
+            destination.write_bytes(source.read_bytes())
+            self.window._refresh_scores(destination)
+
+        sha256_file.assert_not_called()
+        self.assertIn('超过 64 MiB', self.window.lbl_info.text())
+        self.assertFalse(self.window.btn_play.isEnabled())
+
+    def test_export_blocks_playback_hotkey_update_and_mini_selection(self):
+        window = self.window
+        selected = window._selected_path()
+
+        with patch.object(window, '_midi_exporting', True):
+            window._update_controls()
+            window._on_hotkey(main_window.HOTKEY_START_STOP)
+            window._check_for_updates()
+            window._select_mini_score(1)
+
+        self.assertIsNone(window._player)
+        self.assertFalse(window._updating)
+        self.assertEqual(window._selected_path(), selected)
 
     def test_import_does_not_overwrite_when_existence_check_is_stale(self):
         incoming = self.scores_dir / 'incoming'
@@ -724,6 +758,21 @@ class MiniWindowTest(unittest.TestCase):
         self.assertTrue(self.window.btn_update.isEnabled())
         self.assertEqual(self.window.lbl_update.text(), '更新失败')
         warning.assert_called_once()
+
+    def test_program_check_failure_still_checks_scores_in_packaged_app(self):
+        check = UpdateCheck(updates=(), total=3)
+        with (patch.object(main_window.sys, 'frozen', True, create=True),
+              patch.object(main_window.ApplicationUpdater, 'check_for_update',
+                           side_effect=UpdateError('发布接口超时')),
+              patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=check) as scores,
+              patch.object(main_window.QMessageBox, 'information') as information):
+            self.window.btn_update.click()
+            self.wait_for(lambda: not self.window._updating)
+
+        scores.assert_called_once()
+        information.assert_called_once()
+        self.assertTrue(self.window.btn_update.isEnabled())
+        self.assertIn('继续检查曲库', self.window.txt_log.toPlainText())
 
     def test_update_check_reports_local_name_conflicts(self):
         check = UpdateCheck(updates=(), total=4, local_conflicts=('d.txt',))

@@ -13,7 +13,6 @@ import mido
 from core.mapping import build_play_notes, to_action
 from core.midi_preprocess import MidiPreprocessOptions
 from core.score import (
-    SCORE_SUFFIXES,
     ScoreEvent,
     assign_score_artists,
     load_midi,
@@ -21,7 +20,8 @@ from core.score import (
     load_txt,
     score_artist_candidates,
 )
-from core.updater import RemoteScore, ScoreUpdater, UpdateError, _read_url, git_blob_sha
+from core.updater import RemoteScore, ScoreUpdater, UpdateCheck, UpdateError, _read_url, git_blob_sha
+from tools.copy_bundled_scores import copy_bundled_scores
 
 
 class ScoreTests(unittest.TestCase):
@@ -252,13 +252,25 @@ class ScoreUpdaterTests(unittest.TestCase):
         path = self.scores_dir / '.git-scores.json'
         path.write_text(json.dumps({'version': 1, 'scores': list(names)}), encoding='utf-8')
 
-    def test_bundled_git_manifest_matches_score_files(self):
+    def test_bundled_git_manifest_lists_existing_score_files(self):
         scores = Path(__file__).resolve().parents[1] / 'scores'
         manifest = json.loads((scores / '.git-scores.json').read_text(encoding='utf-8'))
-        actual = {path.name for path in scores.iterdir()
-                  if path.suffix.lower() in SCORE_SUFFIXES}
-        self.assertEqual(manifest['version'], 1)
-        self.assertEqual(set(manifest['scores']), actual)
+        managed = ScoreUpdater(scores).bundled_score_names()
+        self.assertEqual(len(manifest['scores']), len(managed))
+
+    def test_copy_bundled_scores_omits_user_songs_and_backups(self):
+        self.write_manifest(['built-in.txt'])
+        (self.scores_dir / 'built-in.txt').write_bytes(b'TITLE=managed\n1\n')
+        (self.scores_dir / 'local.txt').write_bytes(b'TITLE=local\n2\n')
+        backups = self.scores_dir / '.update-backups'
+        backups.mkdir()
+        (backups / 'previous.txt').write_bytes(b'TITLE=previous\n3\n')
+        destination = self.scores_dir / 'packaged'
+
+        copy_bundled_scores(self.scores_dir, destination)
+
+        self.assertEqual({path.name for path in destination.iterdir()},
+                         {'built-in.txt', '.git-scores.json'})
 
     def test_check_detects_only_changed_or_missing_scores(self):
         same_data = b'TITLE=same\nBPM=60\n1 2\n'
@@ -296,19 +308,42 @@ class ScoreUpdaterTests(unittest.TestCase):
         self.assertEqual(check.updates, remote)
         self.assertEqual(check.removed, ('old.txt',))
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows case-insensitive filenames')
-    def test_case_only_remote_rename_is_not_treated_as_removal(self):
-        data = b'TITLE=same\nBPM=60\n1 2\n'
-        (self.scores_dir / 'Song.txt').write_bytes(data)
+    def test_case_only_remote_rename_syncs_without_losing_the_score(self):
+        original = b'TITLE=same\nBPM=60\n1 2\n'
+        changed = b'TITLE=same\nBPM=60\n1 2 3\n'
+        local_path = self.scores_dir / 'Song.txt'
+        remote_path = self.scores_dir / 'song.txt'
+        local_path.write_bytes(original)
+        self.write_manifest(['Song.txt'])
+        case_insensitive = remote_path.exists()
+        remote = (self.remote('song.txt', changed),)
+
+        with (patch('core.updater._fetch_remote_scores', return_value=remote),
+              patch.object(self.updater, '_download', return_value=changed)):
+            check = self.updater.check_for_updates()
+            result = self.updater.install_updates(check.updates, removed=check.removed)
+            verified = self.updater.check_for_updates()
+
+        self.assertEqual(check.updates, remote)
+        self.assertEqual(check.local_conflicts, ())
+        self.assertEqual(check.removed, () if case_insensitive else ('Song.txt',))
+        self.assertEqual(remote_path.read_bytes(), changed)
+        self.assertEqual((result.backup_dir / 'Song.txt').read_bytes(), original)
+        self.assertEqual(verified, UpdateCheck(updates=(), total=1))
+
+    def test_case_only_remote_rename_restores_a_missing_score(self):
+        data = b'TITLE=restored\nBPM=60\n1 2\n'
         self.write_manifest(['Song.txt'])
         remote = (self.remote('song.txt', data),)
 
-        with patch('core.updater._fetch_remote_scores', return_value=remote):
+        with (patch('core.updater._fetch_remote_scores', return_value=remote),
+              patch.object(self.updater, '_download', return_value=data)):
             check = self.updater.check_for_updates()
+            result = self.updater.install_updates(check.updates, removed=check.removed)
 
-        self.assertEqual(check.updates, ())
-        self.assertEqual(check.removed, ())
-        self.assertEqual((self.scores_dir / 'Song.txt').read_bytes(), data)
+        self.assertEqual(result.removed, ())
+        self.assertEqual((self.scores_dir / 'song.txt').read_bytes(), data)
+        self.assertEqual(self.updater.managed_score_names(), {'song.txt'})
 
     def test_install_removes_only_managed_scores_and_backs_them_up(self):
         old_data = b'TITLE=old\nBPM=60\n1\n'

@@ -64,6 +64,7 @@ from core.midi_preprocess import (
     MidiPreprocessOptions,
     preprocess_midi,
     sha256_file,
+    validate_midi_size,
 )
 from core.score import SCORE_SUFFIXES, assign_score_artists, is_midi_path, load_score
 from core.updater import ScoreUpdater, UpdateError
@@ -593,7 +594,8 @@ class MainWindow(QMainWindow):
 
         def add_artist_group(artist: str, paths: list[Path]) -> None:
             total = artist_counts[artist]
-            header = QListWidgetItem(f'▾ {artist}（{total} 首）')
+            count = str(total) if len(paths) == total else f'{len(paths)}/{total}'
+            header = QListWidgetItem(f'{artist}（{count} 首）')
             header.setData(_SCORE_GROUP_ROLE, artist)
             header.setFlags(header.flags() & ~Qt.ItemIsSelectable)
             font = header.font()
@@ -603,8 +605,6 @@ class MainWindow(QMainWindow):
             header.setBackground(QBrush(QColor('#20334C')))
             header.setToolTip(f'歌手分组 · 共 {total} 首\n当前显示 {len(paths)} 首')
             self.list_scores.addItem(header)
-            for path in paths:
-                add_song(path, grouped=True)
 
         with QSignalBlocker(self.list_scores):
             self.list_scores.clear()
@@ -622,9 +622,9 @@ class MainWindow(QMainWindow):
                 paths = sorted(grouped[artist], key=lambda path: path.name.lower())
                 add_artist_group(artist, paths)
                 for path in paths:
+                    item = add_song(path, grouped=True)
                     if path == selected:
-                        selected_item = self.list_scores.item(self.list_scores.count() - len(paths)
-                                                              + paths.index(path))
+                        selected_item = item
             if selected_item is None:
                 selected_item = next(
                     (self.list_scores.item(row) for row in range(self.list_scores.count())
@@ -638,7 +638,7 @@ class MainWindow(QMainWindow):
         self._update_info()
 
     def _check_for_updates(self):
-        if (self._closing or self._updating or self._state in _ACTIVE_STATES
+        if (self._closing or self._updating or self._midi_exporting or self._state in _ACTIVE_STATES
                 or (self._player and self._player.active)):
             return
         self._updating = True
@@ -648,17 +648,25 @@ class MainWindow(QMainWindow):
         threading.Thread(target=self._run_update_check, daemon=True).start()
 
     def _run_update_check(self):
+        app_error = None
         try:
-            release = None
             if getattr(sys, 'frozen', False):
-                release = ApplicationUpdater().check_for_update()
-            if release is not None:
-                self._bridge.app_update_checked.emit(release)
-            else:
-                check = ScoreUpdater(SCORES_DIR).check_for_updates()
-                self._bridge.update_checked.emit(check)
+                try:
+                    release = ApplicationUpdater().check_for_update()
+                except UpdateError as exc:
+                    app_error = str(exc)
+                    self._bridge.log.emit(f'程序更新检查失败（{app_error}），继续检查曲库')
+                else:
+                    if release is not None:
+                        self._bridge.app_update_checked.emit(release)
+                        return
+            check = ScoreUpdater(SCORES_DIR).check_for_updates()
         except Exception as exc:
-            self._bridge.update_failed.emit(str(exc))
+            message = (f'程序更新检查失败（{app_error}）\n曲库更新检查失败（{exc}）'
+                       if app_error is not None else str(exc))
+            self._bridge.update_failed.emit(message)
+        else:
+            self._bridge.update_checked.emit(check)
 
     def _on_app_update_checked(self, release: ApplicationRelease):
         if self._closing:
@@ -852,7 +860,8 @@ class MainWindow(QMainWindow):
         self._mini.set_library(titles, self.list_scores.currentRow(), group_rows=group_rows)
 
     def _select_mini_score(self, row: int):
-        if self._closing or not 0 <= row < self.list_scores.count():
+        if (self._closing or self._updating or self._midi_exporting
+                or not 0 <= row < self.list_scores.count()):
             return
         target = self._item_path(self.list_scores.item(row))
         if target is None:
@@ -899,20 +908,25 @@ class MainWindow(QMainWindow):
         path = self._selected_path()
         if path is None:
             self.lbl_info.setText(self._empty_library_text)
+            self.lbl_midi_hint.clear()
             return
+        midi_file = is_midi_path(path)
+        self.chk_auto_fit.setText('自动八度适配音域' if midi_file else '自动移调适配音域')
         try:
             stat = path.stat()
+            if midi_file:
+                validate_midi_size(stat.st_size)
             signature = (stat.st_size, stat.st_mtime_ns)
             cached_hash = self._source_hashes.get(path)
             if cached_hash is not None and cached_hash[0] == signature:
                 source_hash = cached_hash[1]
             else:
-                source_hash = sha256_file(path)
+                source_hash = sha256_file(path, midi_limit=midi_file)
                 self._source_hashes[path] = (signature, source_hash)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.lbl_info.setText(f'无法读取曲谱：{exc}')
+            self.lbl_midi_hint.clear()
             return
-        midi_file = is_midi_path(path)
         if midi_file:
             options = self._midi_options_for(path, source_hash)
             algorithm = MIDI_PREPROCESS_VERSION
@@ -921,7 +935,6 @@ class MainWindow(QMainWindow):
             options = None
             algorithm = 'txt'
             fingerprint = ''
-        self.chk_auto_fit.setText('自动八度适配音域' if midi_file else '自动移调适配音域')
         key = (path, source_hash, algorithm, fingerprint)
         if key not in self._score_cache:
             self.lbl_info.setText('正在解析曲谱…')
@@ -1492,11 +1505,11 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         refresh_action = menu.addAction('刷新曲库')
         chosen = menu.exec(self.list_scores.viewport().mapToGlobal(position))
-        if chosen == add_action:
+        if chosen == add_action and self.btn_add.isEnabled():
             self._add_score()
         elif chosen == delete_action:
             self._delete_selected_score()
-        elif chosen == refresh_action:
+        elif chosen == refresh_action and self.btn_refresh.isEnabled():
             self._refresh_scores()
 
     def _delete_selected_score(self):
@@ -1564,6 +1577,8 @@ class MainWindow(QMainWindow):
             dest = SCORES_DIR / src.name
             created = False
             try:
+                if is_midi_path(src):
+                    validate_midi_size(src.stat().st_size)
                 if src.resolve() == dest.resolve():
                     selected = dest
                 else:
@@ -1583,7 +1598,7 @@ class MainWindow(QMainWindow):
                         selected = dest
                 if is_midi_path(dest):
                     midi_paths.append(dest)
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 if created:
                     try:
                         dest.unlink(missing_ok=True)
@@ -1656,7 +1671,7 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def _start_play(self):
-        if (self._closing or self._updating or self._pending_mini_score is not None
+        if (self._closing or self._updating or self._midi_exporting or self._pending_mini_score is not None
                 or self._state in _ACTIVE_STATES or (self._player and self._player.active)):
             return
         self._update_info()
@@ -1711,9 +1726,13 @@ class MainWindow(QMainWindow):
         self.lbl_progress.setText('准备演奏…')
         self._on_state('countdown')
         self._append_log('仅测试模式：只走时间轴' if dry else '已启用 Windows 输入后端（SendInput）')
-        summary = f'开始演奏《{score.name}》 · {len(notes)} 个音 · 移调 {applied:+d} 半音 · 速度 {self.slider_speed.value()}%'
+        midi_file = score.midi_analysis is not None
+        pitch_label = '整体八度' if midi_file else '移调'
+        summary = (f'开始演奏《{score.name}》 · {len(notes)} 个音 · {pitch_label} {applied:+d} 半音'
+                   f' · 速度 {self.slider_speed.value()}%')
         if dropped:
-            summary += f' · 过短跳过 {dropped} 个'
+            reason = '过短或超范围' if midi_file else '过短'
+            summary += f' · 跳过 {dropped} 个（{reason}）'
         self._append_log(summary)
 
     def _toggle_pause(self):
@@ -1789,7 +1808,8 @@ class MainWindow(QMainWindow):
             progress = '正在切换曲目…'
         self._mini.set_snapshot(
             title, self.lbl_state.text(), progress,
-            can_select=not self._closing and self._selected_path() is not None,
+            can_select=(not self._closing and not self._updating and not self._midi_exporting
+                        and self._selected_path() is not None),
             can_play=self.btn_play.isEnabled(),
             can_pause=self.btn_pause.isEnabled(),
             can_stop=self.btn_stop.isEnabled(),

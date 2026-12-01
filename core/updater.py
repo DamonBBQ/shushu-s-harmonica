@@ -22,7 +22,7 @@ _REPOSITORY = 'DamonBBQ/shushu-s-harmonica'
 _BRANCH = 'main'
 _API_URL = f'https://api.github.com/repos/{_REPOSITORY}/contents/scores?ref={_BRANCH}'
 _RAW_ROOT = f'https://raw.githubusercontent.com/{_REPOSITORY}/{_BRANCH}/scores'
-_MANIFEST_NAME = '.git-scores.json'
+SCORE_MANIFEST_NAME = '.git-scores.json'
 _TIMEOUT_SECONDS = 20
 _MAX_NETWORK_ATTEMPTS = 3
 _RETRYABLE_HTTP_STATUS = {408, 425, 429, 500, 502, 503, 504}
@@ -65,10 +65,6 @@ def git_blob_sha(data: bytes) -> str:
     # Git blob IDs include a header, so they differ from a plain SHA-1 of the file.
     header = f'blob {len(data)}\0'.encode('ascii')
     return hashlib.sha1(header + data).hexdigest()
-
-
-def _score_key(name: str) -> str:
-    return name.casefold() if os.name == 'nt' else name
 
 
 def _read_url(
@@ -155,22 +151,50 @@ class ScoreUpdater:
     def managed_score_names(self) -> set[str]:
         return self._load_managed_scores()
 
+    def bundled_score_names(self) -> set[str]:
+        managed = self._load_managed_scores()
+        if not managed:
+            raise UpdateError('内置曲库缺少有效的 Git 曲目清单')
+        present = {entry.name for entry in self.scores_dir.iterdir() if entry.is_file()}
+        missing = sorted(managed - present)
+        if missing:
+            raise UpdateError('内置曲库缺少清单中的曲谱：' + '、'.join(missing))
+        return managed
+
+    def _matching_managed_name(self, name: str, managed: set[str]) -> str | None:
+        if name in managed:
+            return name
+        for existing in managed:
+            if existing.casefold() != name.casefold():
+                continue
+            try:
+                if (self.scores_dir / existing).samefile(self.scores_dir / name):
+                    # A separate hard link or symlink can have the same file ID.
+                    if not any(entry.name == name for entry in self.scores_dir.iterdir()):
+                        return existing
+            except FileNotFoundError:
+                continue
+        return None
+
     def check_for_updates(self) -> UpdateCheck:
         remote_scores = _fetch_remote_scores()
         managed_scores = self._load_managed_scores()
-        managed_keys = {_score_key(name) for name in managed_scores}
+        matched_names: set[str] = set()
         updates: list[RemoteScore] = []
         local_conflicts: list[str] = []
         for remote in remote_scores:
             path = self.scores_dir / remote.name
             try:
+                managed_name = self._matching_managed_name(remote.name, managed_scores)
+                if managed_name is not None:
+                    matched_names.add(managed_name)
                 local_data = path.read_bytes()
             except FileNotFoundError:
                 updates.append(remote)
                 continue
             except OSError as exc:
                 raise UpdateError(f'无法读取本地曲谱 {remote.name}：{exc}') from exc
-            if _score_key(remote.name) not in managed_keys:
+            if managed_name is None:
                 local_conflicts.append(remote.name)
                 continue
             if git_blob_sha(local_data) != remote.blob_sha:
@@ -179,11 +203,7 @@ class ScoreUpdater:
                         and git_blob_sha(local_data.replace(b'\r\n', b'\n')) == remote.blob_sha):
                     continue
                 updates.append(remote)
-        remote_keys = {_score_key(score.name) for score in remote_scores}
-        removed = tuple(sorted(
-            (name for name in managed_scores if _score_key(name) not in remote_keys),
-            key=str.casefold,
-        ))
+        removed = tuple(sorted(managed_scores - matched_names, key=str.casefold))
         return UpdateCheck(
             updates=tuple(updates),
             total=len(remote_scores),
@@ -203,19 +223,26 @@ class ScoreUpdater:
         if sum(update.size for update in updates) > _MAX_TOTAL_BYTES:
             raise UpdateError('本次曲库更新超过允许的总大小，已取消下载')
         managed_scores = self._load_managed_scores()
-        update_names = {update.name for update in updates}
         unknown_removals = set(removed) - managed_scores
         if unknown_removals:
             raise UpdateError('准备删除的曲目不在 Git 清单中，已取消更新')
+
+        try:
+            self.scores_dir.mkdir(parents=True, exist_ok=True)
+            # Update an existing case-insensitive alias using its local spelling.
+            target_names = {
+                update.name: self._matching_managed_name(update.name, managed_scores) or update.name
+                for update in updates
+            }
+        except OSError as exc:
+            raise UpdateError(f'无法准备曲库目录：{exc}') from exc
+        update_names = set(target_names.values())
+        if len(update_names) != len(updates):
+            raise UpdateError('更新清单包含重复曲目，已取消更新')
         if update_names & set(removed):
             raise UpdateError('同一曲谱不能同时更新和删除，已取消更新')
         updated_managed = (managed_scores | update_names) - set(removed)
         manifest_changed = updated_managed != managed_scores
-
-        try:
-            self.scores_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise UpdateError(f'无法创建曲库目录：{exc}') from exc
 
         installed: list[Path] = []
         removed_paths: list[Path] = []
@@ -236,13 +263,26 @@ class ScoreUpdater:
                         progress(index, len(updates), update.name)
 
                 if manifest_changed:
-                    (staging / _MANIFEST_NAME).write_text(
+                    (staging / SCORE_MANIFEST_NAME).write_text(
                         self._serialize_manifest(updated_managed), encoding='utf-8')
 
+                for name in removed:
+                    target = self.scores_dir / name
+                    if not target.exists():
+                        continue
+                    if backup_dir is None:
+                        backup_dir = self._new_backup_dir()
+                    backup = backup_dir / name
+                    shutil.copy2(target, backup)
+                    target.unlink()
+                    replaced.append((target, backup))
+                    removed_paths.append(target)
+
                 for update in updates:
-                    target = self.scores_dir / update.name
+                    name = target_names[update.name]
+                    target = self.scores_dir / name
                     staged_path = staging / update.name
-                    if update.name not in managed_scores:
+                    if name not in managed_scores:
                         data = staged_path.read_bytes()
                         try:
                             with target.open('xb') as output:
@@ -257,33 +297,21 @@ class ScoreUpdater:
                     if target.exists():
                         if backup_dir is None:
                             backup_dir = self._new_backup_dir()
-                        backup = backup_dir / update.name
+                        backup = backup_dir / name
                         shutil.copy2(target, backup)
                     os.replace(staged_path, target)
                     replaced.append((target, backup))
                     installed.append(target)
 
-                for name in removed:
-                    target = self.scores_dir / name
-                    if not target.exists():
-                        continue
-                    if backup_dir is None:
-                        backup_dir = self._new_backup_dir()
-                    backup = backup_dir / name
-                    shutil.copy2(target, backup)
-                    target.unlink()
-                    replaced.append((target, backup))
-                    removed_paths.append(target)
-
                 if manifest_changed:
-                    target = self.scores_dir / _MANIFEST_NAME
+                    target = self.scores_dir / SCORE_MANIFEST_NAME
                     backup: Path | None = None
                     if target.exists():
                         if backup_dir is None:
                             backup_dir = self._new_backup_dir()
-                        backup = backup_dir / _MANIFEST_NAME
+                        backup = backup_dir / SCORE_MANIFEST_NAME
                         shutil.copy2(target, backup)
-                    os.replace(staging / _MANIFEST_NAME, target)
+                    os.replace(staging / SCORE_MANIFEST_NAME, target)
                     replaced.append((target, backup))
         except UpdateError as exc:
             try:
@@ -302,7 +330,7 @@ class ScoreUpdater:
             installed=tuple(installed), backup_dir=backup_dir, removed=tuple(removed_paths))
 
     def _load_managed_scores(self) -> set[str]:
-        path = self.scores_dir / _MANIFEST_NAME
+        path = self.scores_dir / SCORE_MANIFEST_NAME
         try:
             raw = path.read_text(encoding='utf-8')
         except FileNotFoundError:

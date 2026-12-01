@@ -2,6 +2,7 @@ import hashlib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import mido
 
@@ -64,6 +65,16 @@ class MidiAdaptTests(unittest.TestCase):
             PlayNote(0.0, 0.5, *to_action(54)),
             PlayNote(0.5, 0.5, *to_action(64)),
         ])
+
+    def test_oversized_source_is_rejected_before_export(self):
+        source = self.save(self.make_midi())
+        destination = self.directory / 'melody_only.mid'
+        with (patch('core.midi_preprocess._MAX_MIDI_BYTES', 8),
+              patch.object(Path, 'read_bytes', side_effect=AssertionError('unbounded read'))):
+            with self.assertRaisesRegex(ValueError, '超过 64 MiB'):
+                export_harmonica_midi(source, destination)
+
+        self.assertFalse(destination.exists())
 
     def test_export_is_single_track_monophonic_and_keeps_rhythm_metadata(self):
         source = self.save(self.make_midi())

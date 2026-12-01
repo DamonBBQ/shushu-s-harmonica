@@ -319,6 +319,21 @@ class ApplicationUpdaterTests(unittest.TestCase):
         with self.assertRaisesRegex(UpdateError, '运行依赖'):
             self.updater._validate_package(app_dir, '1.1.0')
 
+    def test_validate_rejects_missing_manifest_or_bundled_score(self):
+        app_dir = self.root / 'HarmonicaPlayer'
+        (app_dir / '_internal').mkdir(parents=True)
+        scores = app_dir / 'scores'
+        scores.mkdir()
+        (app_dir / 'HarmonicaPlayer.exe').write_bytes(b'exe')
+        (app_dir / 'app-version.txt').write_text('1.1.0', encoding='utf-8')
+        with self.assertRaisesRegex(UpdateError, 'Git 曲目清单'):
+            self.updater._validate_package(app_dir, '1.1.0')
+
+        (scores / '.git-scores.json').write_text(
+            '{"version": 1, "scores": ["built-in.txt"]}', encoding='utf-8')
+        with self.assertRaisesRegex(UpdateError, 'built-in.txt'):
+            self.updater._validate_package(app_dir, '1.1.0')
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows update helper only')
     def test_prepared_update_launches_detached_powershell(self):
         script = self.root / 'apply-update.ps1'

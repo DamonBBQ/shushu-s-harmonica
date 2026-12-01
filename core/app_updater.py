@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from core.midi_preprocess import MIDI_SUFFIXES
-from core.updater import ScoreUpdater, UpdateError
+from core.updater import SCORE_MANIFEST_NAME, ScoreUpdater, UpdateError
 from core.version import __version__
 
 _REPOSITORY = 'DamonBBQ/shushu-s-harmonica'
@@ -366,7 +366,7 @@ class ApplicationUpdater:
         scores = app_dir / 'scores'
         if not scores.is_dir():
             raise UpdateError('程序更新包缺少内置曲库')
-        ScoreUpdater(scores).managed_score_names()
+        ScoreUpdater(scores).bundled_score_names()
 
     @staticmethod
     def _preserve_local_scores(scores_dir: Path, packaged_scores: Path) -> None:
@@ -379,7 +379,7 @@ class ApplicationUpdater:
         local_conflicts: set[str] = set()
         try:
             for source in scores_dir.iterdir():
-                if (source.name.casefold() == '.git-scores.json'
+                if (source.name.casefold() == SCORE_MANIFEST_NAME
                         or source.name.casefold() in managed_casefold):
                     continue
                 if source.name == '.update-backups' and source.is_dir():
@@ -394,7 +394,7 @@ class ApplicationUpdater:
                     local_conflicts.add(packaged_name)
                 shutil.copy2(source, packaged_scores / source.name)
             if local_conflicts:
-                (packaged_scores / '.git-scores.json').write_text(
+                (packaged_scores / SCORE_MANIFEST_NAME).write_text(
                     ScoreUpdater._serialize_manifest(packaged_managed - local_conflicts),
                     encoding='utf-8',
                 )

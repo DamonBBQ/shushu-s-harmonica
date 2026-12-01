@@ -211,12 +211,23 @@ class _Stream:
         return self.program_counts.most_common(1)[0][0] if self.program_counts else 0
 
 
-def sha256_file(path: str | Path) -> str:
+def sha256_file(path: str | Path, *, midi_limit: bool = False) -> str:
     digest = hashlib.sha256()
     with Path(path).open('rb') as source:
+        if midi_limit:
+            validate_midi_size(os.fstat(source.fileno()).st_size)
+        size = 0
         for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            if midi_limit:
+                size += len(chunk)
+                validate_midi_size(size)
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def validate_midi_size(size: int) -> None:
+    if size > _MAX_MIDI_BYTES:
+        raise ValueError('MIDI 文件超过 64 MiB 限制，请先拆分或精简文件')
 
 
 def preprocess_midi(
@@ -231,9 +242,10 @@ def preprocess_midi(
         options = MidiPreprocessOptions()
     elif isinstance(options, Mapping):
         options = MidiPreprocessOptions.from_dict(options)
-    snapshot = path.read_bytes()
-    if len(snapshot) > _MAX_MIDI_BYTES:
-        raise ValueError('MIDI 文件超过 64 MiB 限制，请先拆分或精简后再导入')
+    with path.open('rb') as source:
+        validate_midi_size(os.fstat(source.fileno()).st_size)
+        snapshot = source.read(_MAX_MIDI_BYTES + 1)
+    validate_midi_size(len(snapshot))
     source_hash = hashlib.sha256(snapshot).hexdigest()
     if source_sha256 is not None and source_sha256 != source_hash:
         raise ValueError('曲谱文件已变化，请重新选择后再解析')
