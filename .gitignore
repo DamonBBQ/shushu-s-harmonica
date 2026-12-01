@@ -5,6 +5,9 @@ __pycache__/
 # PyInstaller
 build/
 dist/
+# 带版本/环境后缀的构建输出，如 build-158/、dist-fresh/
+build-*/
+dist-*/
 *.spec
 
 # Score updater runtime files
