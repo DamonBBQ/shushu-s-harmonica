@@ -141,11 +141,11 @@ class ApplicationUpdater:
                 value = ''
             if value:
                 try:
-                    parse_version(value)
+                    version = parse_version(value)
                 except UpdateError:
                     pass
                 else:
-                    return value
+                    return '.'.join(map(str, version))
         return __version__
 
     def check_for_update(self, current_version: str = __version__) -> ApplicationRelease | None:

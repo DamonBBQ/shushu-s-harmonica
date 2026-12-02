@@ -41,7 +41,7 @@ dist\HarmonicaPlayer-<版本>-windows-x64.zip
 dist\HarmonicaPlayer-<版本>-windows-x64.zip.sha256
 ```
 
-发布时创建与版本对应的 Git tag（例如 `v1.1.0`），将 ZIP 和 `.sha256` 一起上传到该 tag 的 GitHub Release。Release 必须标记为正式版本，不能是 Draft 或 Pre-release；不要只上传 EXE。应用内「检查更新」会优先安装完整包，没有新程序包时再更新曲谱。 [曲库更新说明](LIBRARY.md#检查更新)
+运行 `python tools/publish_release.py --dry-run` 可在本地检查包名、版本标记和 SHA-256。正式发布时，脚本先上传 ZIP 和 `.sha256` 到对应版本的草稿，两份文件就绪后再发布。已发布的同名资产如需替换，请使用新版本号。应用内「检查更新」会优先安装可用的完整包。 [曲库更新说明](LIBRARY.md#检查更新)
 
 ## 图片键位谱生成工具（历史资料）
 

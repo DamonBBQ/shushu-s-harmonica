@@ -22,7 +22,7 @@
     --notes "说明"         自定义 Release 说明
     --notes-file 路径      从文件读取说明
     --target main          tag 指向的分支或 commit，默认 main
-    --no-clobber           已存在同名资产时失败，而不是覆盖
+    --no-clobber           草稿中的同名资产内容不同时停止发布
 
 如果已安装 gh CLI，等价的一行命令是：
     gh release create v1.5.8 <zip> <zip>.sha256 --title v1.5.8 --generate-notes --latest
@@ -40,6 +40,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 API_BASE = 'https://api.github.com'
@@ -151,6 +152,26 @@ def ensure_checksum(zip_path: Path) -> Path:
     return checksum_path
 
 
+def validate_zip(path: Path, version: str) -> None:
+    expected = RELEASE_NAME.format(version=version)
+    if path.name != expected:
+        fail(f'请将压缩包命名为 {expected}')
+    try:
+        with zipfile.ZipFile(path) as archive:
+            root = 'HarmonicaPlayer/'
+            names = set(archive.namelist())
+            if (root + 'HarmonicaPlayer.exe' not in names
+                    or root + 'scores/.git-scores.json' not in names
+                    or not any(name.startswith(root + '_internal/') and not name.endswith('/')
+                               for name in names)):
+                fail('压缩包缺少 EXE、运行依赖或曲库清单')
+            marker = archive.read(root + 'app-version.txt').decode('utf-8').strip()
+    except (OSError, KeyError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+        fail(f'无法读取发布包的版本信息（{exc}）')
+    if marker != version:
+        fail(f'包内版本 {marker!r} 与目标版本 {version} 不一致')
+
+
 def api(method: str, url: str, token: str, payload: dict | None = None,
         raw: bytes | None = None, content_type: str | None = None) -> tuple[int, object]:
     """调用 GitHub API；成功返回解析后的 JSON（或 None），失败返回原始文本。"""
@@ -175,8 +196,8 @@ def api(method: str, url: str, token: str, payload: dict | None = None,
             return response.status, (json.loads(body) if body else None)
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode('utf-8', 'replace')
-    except urllib.error.URLError as exc:
-        fail(f'网络请求失败（{exc.reason}），可稍后重试: {method} {url}')
+    except (urllib.error.URLError, TimeoutError) as exc:
+        fail(f'网络请求失败（{getattr(exc, "reason", exc)}），可稍后重试 {method} {url}')
 
 
 def default_notes(version: str) -> str:
@@ -194,9 +215,9 @@ def default_notes(version: str) -> str:
     lines.extend([
         '### 安装说明',
         '1. 下载并解压 `' + RELEASE_NAME.format(version=version) + '`',
-        '2. 双击 `HarmonicaPlayer.exe` 运行',
+        '2. 右键 `HarmonicaPlayer.exe`，选择「以管理员身份运行」',
         '',
-        '> 这是 one-folder 打包，请勿只单独复制 EXE，需连同 `_internal` 和 `scores` 目录一起使用。',
+        '> 请将 EXE、`_internal` 和 `scores` 保留在同一目录。',
     ])
     return '\n'.join(lines)
 
@@ -206,19 +227,30 @@ def get_release(repo: str, tag: str, token: str) -> dict | None:
     if status == 200 and isinstance(body, dict):
         return body
     if status == 404:
-        return None
+        # A draft can exist before GitHub creates the Git tag.
+        page = 1
+        while True:
+            status, releases = api('GET', f'{API_BASE}/repos/{repo}/releases?per_page=100&page={page}', token)
+            if status != 200 or not isinstance(releases, list):
+                fail(f'无法查询 Release 草稿（HTTP {status}）{releases}')
+            for release in releases:
+                if release.get('tag_name') == tag:
+                    return release
+            if len(releases) < 100:
+                return None
+            page += 1
     fail(f'查询 Release 失败（HTTP {status}）: {body}')
     raise AssertionError('unreachable')
 
 
 def create_release(repo: str, tag: str, token: str, notes: str, target: str) -> dict:
-    info(f'创建 Release {tag}（target={target}）')
+    info(f'创建 Release 草稿 {tag}（target={target}）')
     status, body = api('POST', f'{API_BASE}/repos/{repo}/releases', token, payload={
         'tag_name': tag,
         'target_commitish': target,
         'name': tag,
         'body': notes,
-        'draft': False,
+        'draft': True,
         'prerelease': False,
     })
     if status == 201 and isinstance(body, dict):
@@ -242,24 +274,46 @@ def delete_asset(repo: str, asset_id: int, token: str) -> None:
         fail(f'删除旧资产失败（HTTP {status}）: {body}')
 
 
-def upload_asset(repo: str, release: dict, path: Path, token: str, clobber: bool) -> None:
-    release_id = release['id']
-    existing = {asset['name']: asset for asset in release.get('assets', [])}
-    if path.name in existing:
-        if not clobber:
-            fail(f'资产 {path.name} 已存在，如需覆盖请去掉 --no-clobber')
-        info(f'覆盖已有资产: {path.name}')
-        delete_asset(repo, existing[path.name]['id'], token)
-
+def upload_asset(release: dict, path: Path, token: str) -> None:
     upload_url = release['upload_url'].split('{', 1)[0]
     url = f'{upload_url}?{urllib.parse.urlencode({"name": path.name})}'
     size_mb = path.stat().st_size / 1024 / 1024
     info(f'上传 {path.name}（{size_mb:.2f} MB）...')
     status, body = api('POST', url, token, raw=path.read_bytes())
-    if status in (200, 201):
+    if (status == 201 and isinstance(body, dict) and body.get('state') == 'uploaded'
+            and body.get('name') == path.name and body.get('size') == path.stat().st_size):
         info(f'上传完成: {path.name}')
         return
     fail(f'上传 {path.name} 失败（HTTP {status}）: {body}')
+
+
+def publish_assets(repo: str, release: dict, paths: tuple[Path, Path], token: str,
+                   *, no_clobber: bool) -> None:
+    existing = {asset['name']: asset for asset in release.get('assets', [])}
+    pending = []
+    for path in paths:
+        asset = existing.get(path.name)
+        if asset is not None:
+            if (asset.get('state') == 'uploaded' and asset.get('size') == path.stat().st_size
+                    and asset.get('digest') == f'sha256:{sha256_of(path)}'):
+                info(f'复用已上传文件 {path.name}')
+                continue
+            if not release.get('draft'):
+                fail(f'正式版已有同名文件 {path.name}，请使用新版本号发布')
+            if no_clobber:
+                fail(f'草稿已存在同名文件 {path.name}')
+        pending.append((path, asset))
+
+    for path, asset in pending:
+        if asset is not None:
+            delete_asset(repo, asset['id'], token)
+        upload_asset(release, path, token)
+
+    if release.get('draft'):
+        status, body = api('PATCH', f'{API_BASE}/repos/{repo}/releases/{release["id"]}', token,
+                           payload={'draft': False, 'prerelease': False})
+        if status != 200 or not isinstance(body, dict) or body.get('draft') is not False:
+            fail(f'正式发布失败（HTTP {status}）{body}')
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -273,14 +327,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--notes-file', type=Path, help='从文件读取 Release 说明')
     parser.add_argument('--target', default='main', help='tag 指向的分支或 commit，默认 main')
     parser.add_argument('--token', help='GitHub token，默认读 GH_TOKEN / GITHUB_TOKEN')
-    parser.add_argument('--no-clobber', action='store_true', help='已存在同名资产时报错而不是覆盖')
+    parser.add_argument('--no-clobber', action='store_true', help='草稿中的同名资产内容不同时停止发布')
     parser.add_argument('--dry-run', action='store_true', help='只做本地检查，不调用 GitHub 接口')
     args = parser.parse_args(argv)
 
     version = args.version or read_version()
+    if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
+        fail('版本号须使用 1.5.8 这样的格式')
     tag = f'v{version}'
     repo = args.repo or detect_repo()
     zip_path = locate_zip(version, args.zip)
+    validate_zip(zip_path, version)
     checksum_path = ensure_checksum(zip_path)
 
     if args.notes_file is not None:
@@ -299,9 +356,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         info('dry-run 模式，以下操作会被执行（未实际调用接口）:')
-        print(f'  1. 确保 tag {tag} 指向 {args.target}')
-        print(f'  2. 创建/复用 Release {tag}（正式版，非 Draft / Pre-release）')
-        print(f'  3. 上传 {zip_path.name} 与 {checksum_path.name}')
+        print(f'  1. 创建 tag {tag} 时使用 {args.target} 作为目标')
+        print(f'  2. 创建或续用 Release {tag} 草稿')
+        print(f'  3. 上传 {zip_path.name} 与 {checksum_path.name} 后正式发布')
         print(f'  4. 访问 https://github.com/{repo}/releases/tag/{tag}')
         if not token:
             info('提示: 未检测到 token，正式发布前需设置 GH_TOKEN')
@@ -315,14 +372,9 @@ def main(argv: list[str] | None = None) -> int:
     if release is None:
         release = create_release(repo, tag, token, notes, args.target)
     else:
-        info(f'Release {tag} 已存在，直接补充资产')
-        if release.get('draft'):
-            api('PATCH', f'{API_BASE}/repos/{repo}/releases/{release["id"]}',
-                token, payload={'draft': False})
-            info('已把 Draft 状态改为正式发布')
+        info(f'继续处理已有的 Release {tag}')
 
-    upload_asset(repo, release, zip_path, token, clobber=not args.no_clobber)
-    upload_asset(repo, release, checksum_path, token, clobber=not args.no_clobber)
+    publish_assets(repo, release, (zip_path, checksum_path), token, no_clobber=args.no_clobber)
 
     info('完成。')
     info(f'Release 页面: {release.get("html_url", f"https://github.com/{repo}/releases/tag/{tag}")}')

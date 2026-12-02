@@ -38,6 +38,7 @@ class _ElidedLabel(QLabel):
 
 class MiniWindow(QWidget):
     score_selected = Signal(int)
+    group_toggled = Signal(str)
     play_requested = Signal()
     pause_requested = Signal()
     stop_requested = Signal()
@@ -56,7 +57,7 @@ class MiniWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._pause_action = False
         self._library_titles: list[str] = []
-        self._library_signature: tuple[tuple[str, ...], tuple[int, ...]] | None = None
+        self._library_signature: tuple[tuple[str, ...], tuple[tuple[int, str], ...], bool] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
@@ -166,9 +167,12 @@ class MiniWindow(QWidget):
         self._action.setText(action_text)
 
     def set_library(self, titles: list[str], selected_row: int, *,
-                    group_rows: set[int] | None = None) -> None:
-        groups = set(group_rows or ())
-        signature = (tuple(titles), tuple(sorted(groups)))
+                    group_rows: dict[int, str] | None = None, can_toggle_groups: bool = False,
+                    preserve_scroll: bool = False) -> None:
+        scroll_bar = self._library.verticalScrollBar()
+        scroll_position = scroll_bar.value() if preserve_scroll else None
+        groups = group_rows or {}
+        signature = (tuple(titles), tuple(sorted(groups.items())), can_toggle_groups)
         if signature != self._library_signature:
             self._library_signature = signature
             self._library_titles = titles.copy()
@@ -177,6 +181,8 @@ class MiniWindow(QWidget):
                 item = QListWidgetItem(title)
                 if row in groups:
                     item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
+                    if can_toggle_groups:
+                        item.setData(Qt.UserRole + 1, groups[row])
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
@@ -197,6 +203,9 @@ class MiniWindow(QWidget):
                 None,
             )
         self._library.setCurrentItem(selected_item)
+        if scroll_position is not None:
+            self._library.doItemsLayout()
+            scroll_bar.setValue(scroll_position)
 
     def _set_picker_visible(self, visible: bool) -> None:
         self._choose.setChecked(visible)
@@ -214,6 +223,9 @@ class MiniWindow(QWidget):
     def _on_score_clicked(self, item: QListWidgetItem) -> None:
         row = item.data(Qt.UserRole)
         if row is None:
+            artist = item.data(Qt.UserRole + 1)
+            if artist is not None:
+                self.group_toggled.emit(artist)
             return
         self._set_picker_visible(False)
         self.score_selected.emit(int(row))

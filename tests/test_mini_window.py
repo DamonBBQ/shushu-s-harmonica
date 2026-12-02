@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import mido
 
-from PySide6.QtCore import QPoint, QRect, QSettings, Qt
+from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QListWidget, QMessageBox, QPushButton, QSlider
 
@@ -250,8 +250,8 @@ class MiniWindowTest(unittest.TestCase):
         self.assertEqual(mini_library.count(), 4)
         window.edit_score_search.setText('晴天')
         self.assertEqual(window.list_scores.count(), 2)
-        self.assertEqual(window.list_scores.item(0).text(), '▾ 周杰伦（1/3 首）')
-        self.assertEqual(mini_library.item(0).text(), '▾ 周杰伦（1/3 首）')
+        self.assertEqual(window.list_scores.item(0).text(), '周杰伦（1/3 首）')
+        self.assertEqual(mini_library.item(0).text(), '周杰伦（1/3 首）')
         self.assertEqual(window._selected_path(), self.scores_dir / '晴天 - 周杰伦.txt')
 
     def test_artist_folder_disappears_after_deleting_below_threshold(self):
@@ -344,8 +344,10 @@ class MiniWindowTest(unittest.TestCase):
         window.library_tabs.setCurrentIndex(1)
         self.assertTrue(window.list_scores.isVisible())
         self.assertEqual(window.list_scores.count(), 2)
-        self.assertEqual(window.list_scores.item(0).text(), '▾ 周杰伦（1/3 首）')
+        self.assertEqual(window.list_scores.item(0).text(), '周杰伦（1/3 首）')
         self.assertEqual(window._item_path(window.list_scores.item(1)), target)
+        window._on_score_clicked(window.list_scores.item(0))
+        self.assertIn('周杰伦', window._collapsed_groups)
 
         window.library_tabs.setCurrentIndex(0)
         self.assertEqual(window.list_scores.count(), 4)
@@ -415,18 +417,23 @@ class MiniWindowTest(unittest.TestCase):
 
     def test_heart_click_in_delegate_toggles_favorite(self):
         window = self.window
-        target = self.scores_dir / 'c.txt'
+        original_selection = window._selected_path()
+        target = self.write_score('很长的歌名' * 13 + '.txt')
+        window._refresh_scores()
+        self.app.processEvents()
         row = next(
             row for row in range(window.list_scores.count())
             if window._item_path(window.list_scores.item(row)) == target)
-        rect = window.list_scores.visualItemRect(window.list_scores.item(row))
-        heart_rect = QRect(rect.right() - 40, rect.top(), 34, rect.height())
+        option = main_window.QStyleOptionViewItem()
+        option.rect = window.list_scores.visualItemRect(window.list_scores.item(row))
+        heart_rect = window._score_delegate._heart_rect(option)
         self.assertTrue(heart_rect.isValid())
         self.assertLessEqual(heart_rect.right(), window.list_scores.viewport().width())
         QTest.mouseClick(
             window.list_scores.viewport(), Qt.LeftButton,
-            pos=QPoint(rect.right() - 12, rect.center().y()))
-        self.assertIn('c.txt', window._favorites)
+            pos=heart_rect.center())
+        self.assertEqual(window._selected_path(), original_selection)
+        self.assertIn(target.name, window._favorites)
         self.assertTrue(window._settings.value(main_window._FAVORITES_KEY))
 
         item = next(
@@ -442,7 +449,66 @@ class MiniWindowTest(unittest.TestCase):
         self.assertEqual(window._selected_path(), target)
 
         window._toggle_favorite(str(target))
-        self.assertNotIn('c.txt', window._favorites)
+        self.assertNotIn(target.name, window._favorites)
+
+    def test_search_and_mini_can_open_a_collapsed_artist(self):
+        window = self.window
+        for path in self.scores_dir.glob('*.txt'):
+            path.unlink()
+        for name in ('七里香 - 周杰伦.txt', '晴天 - 周杰伦.txt', '安静{周杰伦}.txt'):
+            self.write_score(name)
+        window._refresh_scores()
+        window._toggle_group('周杰伦')
+        self.assertIsNone(window._selected_path())
+        self.assertIn('分组已收起', window.lbl_info.text())
+
+        window.edit_score_search.setText('晴天')
+        self.assertEqual(window._selected_path(), self.scores_dir / '晴天 - 周杰伦.txt')
+        window.edit_score_search.clear()
+        self.assertIn('周杰伦', window._collapsed_groups)
+
+        window.btn_mini.click()
+        window._mini._choose.click()
+        library = window._mini._library
+        self.assertTrue(library.isVisible())
+        item = library.item(0)
+        QTest.mouseClick(library.viewport(), Qt.LeftButton, pos=library.visualItemRect(item).center())
+        self.assertNotIn('周杰伦', window._collapsed_groups)
+        self.assertEqual(library.count(), 4)
+        self.assertTrue(library.isVisible())
+
+    def test_toggling_groups_preserves_scroll_in_both_windows(self):
+        window = self.window
+        for index in range(22):
+            self.write_score(f'普通曲目{index:02d}.txt')
+            self.write_score(f'测试曲目{index:02d} - 张学友.txt')
+        for name in ('七里香 - 周杰伦.txt', '晴天 - 周杰伦.txt', '安静{周杰伦}.txt'):
+            self.write_score(name)
+        window._refresh_scores()
+
+        def group_header(library):
+            return next(library.item(row) for row in range(library.count())
+                        if '周杰伦（' in library.item(row).text())
+
+        def check_toggle(library):
+            header = group_header(library)
+            library.scrollToItem(header, QListWidget.PositionAtCenter)
+            self.app.processEvents()
+            scroll_bar = library.verticalScrollBar()
+            position = scroll_bar.value()
+            self.assertGreater(position, 0)
+            for collapsed in (True, False):
+                rect = library.visualItemRect(group_header(library))
+                QTest.mouseClick(library.viewport(), Qt.LeftButton, pos=rect.center())
+                self.app.processEvents()
+                self.assertEqual('周杰伦' in window._collapsed_groups, collapsed)
+                self.assertEqual(scroll_bar.value(), position)
+                self.assertEqual(library.visualItemRect(group_header(library)).top(), rect.top())
+
+        check_toggle(window.list_scores)
+        window.btn_mini.click()
+        window._mini._choose.click()
+        check_toggle(window._mini._library)
 
     def test_delete_local_score_requires_confirmation_and_clears_cached_state(self):
         window = self.window
@@ -926,7 +992,7 @@ class MiniWindowTest(unittest.TestCase):
             self.wait_for(lambda: not self.window._updating)
 
         scores.assert_called_once()
-        self.assertIn('程序已是最新版本', self.window.txt_log.toPlainText())
+        self.assertIn('当前版本 v', self.window.txt_log.toPlainText())
 
     def test_update_check_reports_local_name_conflicts(self):
         check = UpdateCheck(updates=(), total=4, local_conflicts=('d.txt',))

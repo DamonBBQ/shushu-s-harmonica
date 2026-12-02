@@ -18,6 +18,7 @@ from PySide6.QtCore import (
     QRect,
     QSettings,
     QSignalBlocker,
+    QSize,
     QStandardPaths,
     Qt,
     QTimer,
@@ -35,6 +36,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -151,10 +153,14 @@ class _ScoreListDelegate(QStyledItemDelegate):
 
     favoriteToggled = Signal(str)
 
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        size = super().sizeHint(option, index)
+        size.setWidth(0)
+        return size
+
     @staticmethod
     def _heart_rect(option: QStyleOptionViewItem) -> QRect:
-        # 留出右侧滚动条和行内边距，避免按钮被裁切或被长歌名压住。
-        return QRect(option.rect.right() - 40, option.rect.top(), 34, option.rect.height())
+        return QRect(option.rect.right() - 35, option.rect.top(), 30, option.rect.height())
 
     @staticmethod
     def _draw_heart(painter: QPainter, rect: QRect, liked: bool) -> None:
@@ -179,23 +185,20 @@ class _ScoreListDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         index: QModelIndex,
     ) -> None:
-        super().paint(painter, option, index)
         if index.data(_SCORE_GROUP_ROLE) is not None or not index.data(Qt.UserRole):
+            super().paint(painter, option, index)
             return
-        liked = bool(index.data(_SCORE_FAVORITE_ROLE))
+        display = QStyleOptionViewItem(option)
+        self.initStyleOption(display, index)
         rect = self._heart_rect(option)
+        style = option.widget.style() if option.widget is not None else QApplication.style()
+        text_rect = style.subElementRect(QStyle.SE_ItemViewItemText, display, option.widget)
+        width = min(text_rect.width(), max(0, rect.left() - text_rect.left() - 4))
+        display.text = display.fontMetrics.elidedText(display.text, Qt.ElideRight, width)
+        style.drawControl(QStyle.CE_ItemViewItem, display, painter, option.widget)
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
-        if option.state & QStyle.State_Selected:
-            background = QColor('#284565')
-        elif option.state & QStyle.State_MouseOver:
-            background = QColor('#1C2C42')
-        else:
-            background = QColor('#142236')
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(background)
-        painter.drawRoundedRect(rect.adjusted(2, 3, -2, -3), 7, 7)
-        self._draw_heart(painter, rect, liked)
+        self._draw_heart(painter, rect, bool(index.data(_SCORE_FAVORITE_ROLE)))
         painter.restore()
 
     def editorEvent(
@@ -353,6 +356,8 @@ class MainWindow(QMainWindow):
         self.list_scores = QListWidget()
         self.list_scores.setObjectName('scoreList')
         self.list_scores.setAlternatingRowColors(True)
+        self.list_scores.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list_scores.setTextElideMode(Qt.ElideRight)
         self.list_scores.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_scores.customContextMenuRequested.connect(self._show_library_menu)
         self.list_scores.currentItemChanged.connect(self._on_score_selected)
@@ -431,6 +436,11 @@ class MainWindow(QMainWindow):
         self.lbl_midi_hint.setObjectName('hint')
         self.lbl_midi_hint.setWordWrap(True)
         details_layout.addWidget(self.lbl_midi_hint)
+        for label in (self.lbl_info, self.lbl_midi_hint):
+            label.setTextFormat(Qt.PlainText)
+            policy = label.sizePolicy()
+            policy.setVerticalPolicy(QSizePolicy.Minimum)
+            label.setSizePolicy(policy)
         midi_buttons = QHBoxLayout()
         midi_buttons.setSpacing(8)
         self.btn_midi = QPushButton('MIDI 声部…')
@@ -523,7 +533,7 @@ class MainWindow(QMainWindow):
         self.spin_transpose.setRange(-12, 12)
         self.spin_transpose.setValue(_DEFAULT_TRANSPOSE)
         self.spin_transpose.setSuffix(' 半音')
-        self.spin_transpose.setToolTip('手动移调按当前曲目自动保存；TXT 与 MIDI 均可用，下次选择时恢复')
+        self.spin_transpose.setToolTip('按曲目保存手动移调。开启自动适配时，MIDI 可额外调整整体八度。')
         self.spin_transpose.valueChanged.connect(self._on_transpose_changed)
         transpose_label.setBuddy(self.spin_transpose)
         self.spin_transpose.setAccessibleName(transpose_label.text())
@@ -605,6 +615,7 @@ class MainWindow(QMainWindow):
     def _build_mini_window(self):
         self._mini = MiniWindow()
         self._mini.score_selected.connect(self._select_mini_score)
+        self._mini.group_toggled.connect(self._toggle_group)
         self._mini.play_requested.connect(self._start_play)
         self._mini.pause_requested.connect(self._toggle_pause)
         self._mini.stop_requested.connect(self._stop)
@@ -677,8 +688,14 @@ class MainWindow(QMainWindow):
     def _source_name(source: str) -> str:
         return 'Git 内置' if source == 'git' else '本地'
 
-    def _refresh_scores(self, selected: Path | None = None):
+    def _groups_can_collapse(self) -> bool:
+        return (not self._favorites_only and not self.edit_score_search.text().strip()
+                and self.combo_score_source.currentData() == 'all')
+
+    def _refresh_scores(self, selected: Path | None = None, *, preserve_scroll: bool = False):
         selected = selected or self._selected_path()
+        scroll_bar = self.list_scores.verticalScrollBar()
+        scroll_position = scroll_bar.value() if preserve_scroll else None
         try:
             self._managed_scores = ScoreUpdater(SCORES_DIR).managed_score_names()
         except UpdateError as exc:
@@ -697,6 +714,7 @@ class MainWindow(QMainWindow):
         artist_counts = Counter(artists.values())
         query = self.edit_score_search.text().strip().casefold()
         source_filter = self.combo_score_source.currentData()
+        can_collapse = self._groups_can_collapse()
         visible_files = [
             path for path in files
             if (source_filter == 'all' or self._score_source(path) == source_filter)
@@ -742,10 +760,9 @@ class MainWindow(QMainWindow):
         def add_artist_group(artist: str, paths: list[Path]) -> None:
             total = artist_counts[artist]
             count = str(total) if len(paths) == total else f'{len(paths)}/{total}'
-            # 收藏页必须展开所有分组，否则收藏歌曲可能被折叠状态藏起来。
-            collapsed = artist in self._collapsed_groups and not self._favorites_only
-            arrow = '▸' if collapsed else '▾'
-            header = QListWidgetItem(f'{arrow} {artist}（{count} 首）')
+            collapsed = can_collapse and artist in self._collapsed_groups
+            prefix = ('▸ ' if collapsed else '▾ ') if can_collapse else ''
+            header = QListWidgetItem(f'{prefix}{artist}（{count} 首）')
             header.setData(_SCORE_GROUP_ROLE, artist)
             header.setFlags((header.flags() | Qt.ItemIsEnabled) & ~Qt.ItemIsSelectable)
             font = header.font()
@@ -753,7 +770,8 @@ class MainWindow(QMainWindow):
             header.setFont(font)
             header.setForeground(QBrush(QColor('#DFEAF8')))
             header.setBackground(QBrush(QColor('#20334C')))
-            header.setToolTip(f'歌手分组 · 共 {total} 首\n点击展开或收起')
+            hint = '\n点击展开' if collapsed else '\n点击收起' if can_collapse else ''
+            header.setToolTip(f'歌手分组 · 共 {total} 首{hint}')
             self.list_scores.addItem(header)
 
         with QSignalBlocker(self.list_scores):
@@ -771,7 +789,7 @@ class MainWindow(QMainWindow):
             for artist in sorted(grouped, key=str.casefold):
                 paths = sorted(grouped[artist], key=lambda path: path.name.lower())
                 add_artist_group(artist, paths)
-                if artist in self._collapsed_groups and not self._favorites_only:
+                if can_collapse and artist in self._collapsed_groups:
                     continue
                 for path in paths:
                     item = add_song(path, grouped=True)
@@ -785,7 +803,12 @@ class MainWindow(QMainWindow):
                 )
             if selected_item is not None:
                 self.list_scores.setCurrentItem(selected_item)
-        self._sync_mini_library()
+            elif visible_files:
+                self._empty_library_text = '歌手分组已收起，展开分组后选曲'
+        if scroll_position is not None:
+            self.list_scores.doItemsLayout()
+            scroll_bar.setValue(scroll_position)
+        self._sync_mini_library(preserve_scroll=preserve_scroll)
         self._restore_song_preferences()
         self._update_info()
 
@@ -814,8 +837,7 @@ class MainWindow(QMainWindow):
                     if release is not None:
                         self._bridge.app_update_checked.emit(release)
                         return
-                    self._bridge.log.emit(
-                        f'程序已是最新版本 v{current_version}，继续检查曲库')
+                    self._bridge.log.emit(f'当前版本 v{current_version}，继续检查曲库')
             check = ScoreUpdater(SCORES_DIR).check_for_updates()
         except Exception as exc:
             message = (f'程序更新检查失败（{app_error}）\n曲库更新检查失败（{exc}）'
@@ -1019,13 +1041,17 @@ class MainWindow(QMainWindow):
             self._toggle_group(artist)
 
     def _toggle_group(self, artist: str) -> None:
+        if self._closing or self._updating or self._midi_exporting or not self._groups_can_collapse():
+            return
         if artist in self._collapsed_groups:
             self._collapsed_groups.discard(artist)
         else:
+            if self._state in _ACTIVE_STATES or (self._player and self._player.active):
+                return
             self._collapsed_groups.add(artist)
         self._settings.setValue(_COLLAPSED_GROUPS_KEY, sorted(self._collapsed_groups))
         self._settings.sync()
-        self._refresh_scores(self._selected_path())
+        self._refresh_scores(preserve_scroll=True)
 
     def _toggle_favorite(self, path_value: str) -> None:
         path = Path(path_value)
@@ -1039,18 +1065,21 @@ class MainWindow(QMainWindow):
             action = '标记为喜欢'
         self._settings.setValue(_FAVORITES_KEY, sorted(self._favorites))
         self._settings.sync()
-        self._refresh_scores(path)
-        self._append_log(f'{action}：{name}')
+        self._refresh_scores(preserve_scroll=True)
+        self._append_log(f'{action}《{name}》')
 
-    def _sync_mini_library(self):
+    def _sync_mini_library(self, *, preserve_scroll: bool = False):
         titles = []
-        group_rows = set()
+        group_rows = {}
         for row in range(self.list_scores.count()):
             item = self.list_scores.item(row)
             titles.append(item.text())
-            if item.data(_SCORE_GROUP_ROLE) is not None:
-                group_rows.add(row)
-        self._mini.set_library(titles, self.list_scores.currentRow(), group_rows=group_rows)
+            artist = item.data(_SCORE_GROUP_ROLE)
+            if artist is not None:
+                group_rows[row] = artist
+        self._mini.set_library(titles, self.list_scores.currentRow(), group_rows=group_rows,
+                               can_toggle_groups=self._groups_can_collapse(),
+                               preserve_scroll=preserve_scroll)
 
     def _select_mini_score(self, row: int):
         if (self._closing or self._updating or self._midi_exporting
@@ -1158,6 +1187,9 @@ class MainWindow(QMainWindow):
             return
         self._plan = (score, notes, applied, dropped)
         pitch_label = f'移调 {applied:+d} 半音'
+        manual = self.spin_transpose.value()
+        if midi_file and applied != manual:
+            pitch_label += f'（手动 {manual:+d}，八度 {applied - manual:+d}）'
         parts = [f'可演奏 {len(notes)}/{len(score.events)} 音',
                  f'时长 {score.length / speed:.1f}s', pitch_label]
         if dropped:
@@ -1326,7 +1358,7 @@ class MainWindow(QMainWindow):
             hint = '手动声部按当前文件内容保存；文件变化后会自动重新识别。'
         else:
             hint = ''
-        hint += ' MIDI 保持原始音级，仅做整体八度摆位；超范围音符会跳过，不逐音折返。'
+        hint += ' 超出游戏音域的音符会跳过。'
         if analysis.irreparable_short_notes:
             hint += f' 有 {analysis.irreparable_short_notes} 个短音因下一音过密无法延长。'
         return hint.strip()
@@ -1571,9 +1603,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(table, 1)
 
         explanation = QLabel(
-            'MIDI 音高就是实际音高：不转 C 大调，不逐音折返。'
-            f'仅整体选择 0 / ±12 / ±24 半音，映射到 {RANGE_LOW}–{RANGE_HIGH} 的可演奏音域。'
-            '导出保留 tempo、拍号、调号、起音、时值和休止；原始文件始终只读。'
+            f'导出基于原始旋律，整体调整 0 / ±12 / ±24 半音以适配 {RANGE_LOW}–{RANGE_HIGH} 音域。'
+            '主窗口的手动移调仅用于播放。导出保留速度、拍号、调号、起音和休止。'
         )
         explanation.setObjectName('hint')
         explanation.setWordWrap(True)
@@ -2005,7 +2036,7 @@ class MainWindow(QMainWindow):
         self._mini.set_snapshot(
             title, self.lbl_state.text(), progress,
             can_select=(not self._closing and not self._updating and not self._midi_exporting
-                        and self._selected_path() is not None),
+                        and self.list_scores.count() > 0),
             can_play=self.btn_play.isEnabled(),
             can_pause=self.btn_pause.isEnabled(),
             can_stop=self.btn_stop.isEnabled(),

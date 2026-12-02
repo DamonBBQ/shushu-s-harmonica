@@ -93,6 +93,8 @@ class ApplicationUpdaterTests(unittest.TestCase):
         marker = install_dir / 'app-version.txt'
         marker.write_text(' 1.5.5\n', encoding='utf-8')
         self.assertEqual(ApplicationUpdater.installed_version(install_dir), '1.5.5')
+        (install_dir / 'app-version.txt').write_text('v1.5.5\n', encoding='utf-8')
+        self.assertEqual(ApplicationUpdater.installed_version(install_dir), '1.5.5')
 
         marker.write_text('debug-build', encoding='utf-8')
         self.assertEqual(ApplicationUpdater.installed_version(install_dir), __version__)
