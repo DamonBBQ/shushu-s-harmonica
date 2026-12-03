@@ -30,7 +30,9 @@
 
 ## 打包为 exe
 
-在 Windows 上双击 `build_exe.bat`。脚本优先使用 `.venv` 中的 Python，安装项目依赖与 PyInstaller，运行离线测试并生成窗口模式的 `HarmonicaPlayer`。打包曲库由 `.git-scores.json` 决定，发布目录只收录清单和清单中的内置曲谱。
+在 Windows 上安装 64 位 Python，建议使用 3.12 和 Python 启动器。完整解压源码后，在解压目录双击 `build_exe.bat`。脚本优先使用 `.venv`，再尝试 `py` 启动器和 PATH 中的 Python。它会安装依赖、运行回归测试、用 PyInstaller 生成 EXE，然后按 `.git-scores.json` 整理内置曲库。
+
+打包过程写入源码目录中的 `build_exe.log`。失败后窗口会停在错误信息处，并显示失败阶段及日志路径。通过命令行自动打包时，可用 `build_exe.bat --no-pause` 跳过等待。
 
 输出文件位于 `dist\HarmonicaPlayer\HarmonicaPlayer.exe`。分发时保留整个 `HarmonicaPlayer` 目录，曲谱和 `.git-scores.json` 都放在 EXE 旁的 `scores/` 中。实奏时以管理员身份运行 EXE。
 

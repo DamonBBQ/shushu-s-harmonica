@@ -9,6 +9,7 @@ dist/
 build-*/
 dist-*/
 *.spec
+build_exe.log
 
 # Score updater runtime files
 scores/.update-backups/
