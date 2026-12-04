@@ -3,8 +3,7 @@ on:
   push:
     branches:
       - main
-    paths:
-      - .github/workflows/build-v159.yml
+  workflow_dispatch:
 
 permissions:
   contents: write
