@@ -631,6 +631,8 @@ class MiniWindowTest(unittest.TestCase):
         self.window._import_scores([source])
         self.assertEqual(destination.read_bytes(), original)
         self.assertIn('未覆盖', self.window.txt_log.toPlainText())
+        self.wait_for(lambda: self.window.txt_log.toPlainText().count('MIDI 预处理完成') == 2
+                      and not self.window._score_loading)
 
     def test_oversized_midi_is_neither_copied_nor_hashed(self):
         incoming = self.scores_dir / 'incoming'
