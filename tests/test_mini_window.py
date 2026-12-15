@@ -1194,6 +1194,9 @@ class MiniWindowTest(unittest.TestCase):
             self.window.btn_update.click()
             self.wait_for(lambda: not self.window._updating)
 
+        self.window.resize(852, 630)
+        self.app.processEvents()
+        self.assertTrue(self.window.lbl_update.wordWrap())
         self.assertIn('保留 1 个本地同名曲目', self.window.lbl_update.text())
         self.assertIn('本地同名曲谱', information.call_args.args[2])
 

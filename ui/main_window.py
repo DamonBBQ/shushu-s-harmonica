@@ -486,7 +486,9 @@ class MainWindow(QMainWindow):
         self._favorite_shortcut.setAutoRepeat(False)
         self._favorite_shortcut.activated.connect(self._favorite_current)
         left.addWidget(self.library_tabs, 1)
-        self.lbl_update = ElidedLabel()
+        self.lbl_update = QLabel()
+        self.lbl_update.setTextFormat(Qt.PlainText)
+        self.lbl_update.setWordWrap(True)
         self.lbl_update.setObjectName('hint')
         self.lbl_update.hide()
         left.addWidget(self.lbl_update)
@@ -752,9 +754,12 @@ class MainWindow(QMainWindow):
             return
         self._select_mini_score(rows[(rows.index(current) + step) % len(rows)])
 
+    def _short_filename(self, name: str) -> str:
+        return self.lbl_update.fontMetrics().elidedText(name, Qt.ElideMiddle, 220)
+
     def _show_update(self, message: str):
+        self.lbl_update.setText(message)
         self.lbl_update.show()
-        self.lbl_update.set_full_text(message)
 
     def _refresh_clock(self):
         if self._player is None or self._state != 'playing':
@@ -1143,7 +1148,7 @@ class MainWindow(QMainWindow):
             self._show_update(
                 f'正在下载并校验程序更新包：{done / 1048576:.1f}/{total / 1048576:.1f} MB')
         else:
-            self._show_update(f'正在下载并校验 {done}/{total}：{name}')
+            self._show_update(f'正在下载并校验 {done}/{total}：{self._short_filename(name)}')
 
     def _on_update_installed(self, result):
         if self._closing:
@@ -1974,7 +1979,7 @@ class MainWindow(QMainWindow):
             self._pending_mini_score = None
         self._plan = None
         self._refresh_scores()
-        self._show_update(f'已删除{self._source_name(source)}曲目：{path.name}')
+        self._show_update(f'已删除{self._source_name(source)}曲目：{self._short_filename(path.name)}')
         self._append_log(f'已删除{self._source_name(source)}曲目：{path.name}')
 
     def _add_score(self):
