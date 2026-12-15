@@ -176,6 +176,13 @@ class ApplicationUpdaterTests(unittest.TestCase):
             self.assertEqual(_read_url('https://github.com/metadata', 10), b'ok')
         self.assertEqual(opener.call_count, 2)
 
+    def test_metadata_read_retries_truncated_responses(self):
+        with patch('core.app_updater.urlopen', side_effect=(
+                Response(b'{', {'Content-Length': '2'}),
+                Response(b'{}', {'Content-Length': '2'}))) as opener:
+            self.assertEqual(_read_url('https://github.com/metadata', 10), b'{}')
+        self.assertEqual(opener.call_count, 2)
+
     def test_download_retries_connection_reset(self):
         data = b'verified package'
         release = self.release(data)
@@ -263,6 +270,74 @@ class ApplicationUpdaterTests(unittest.TestCase):
         config = json.loads(prepared.config_path.read_text(encoding='utf-8'))
         self.assertEqual(Path(config['install_dir']), install_dir.resolve())
         self.assertTrue(Path(config['backup_dir']).is_relative_to(install_dir.resolve().parent))
+        expected = {'HarmonicaPlayer.exe', '_internal', 'app-version.txt',
+                    'scores/.git-scores.json', 'scores/built-in.txt'}
+        self.assertEqual(set(config['previous_paths']), expected)
+        self.assertEqual(set(config['incoming_paths']), expected)
+
+    def test_update_plan_only_replaces_owned_entries(self):
+        install_dir, scores_dir, data = self.make_package()
+        (scores_dir / 'new.txt').unlink()
+        (scores_dir / 'old.txt').write_text('1 2 3', encoding='utf-8')
+        (scores_dir / '.git-scores.json').write_text(json.dumps({
+            'version': 1, 'scores': ['built-in.txt', 'old.txt'],
+        }), encoding='utf-8')
+        (install_dir / '个人导出.mid').write_bytes(b'export')
+        with patch('core.app_updater.urlopen', return_value=Response(data)):
+            prepared = self.updater.prepare_update(self.release(data), install_dir, scores_dir)
+        self.addCleanup(prepared.cleanup)
+        config = json.loads(prepared.config_path.read_text(encoding='utf-8'))
+        old, new = set(config['previous_paths']), set(config['incoming_paths'])
+        self.assertEqual(old - new, {'scores/old.txt'})
+        self.assertEqual(new - old, {'scores/new.txt'})
+        self.assertTrue({'个人导出.mid', 'scores/custom.txt', 'scores/.update-backups'}
+                        .isdisjoint(old | new))
+        self.assertEqual((install_dir / '个人导出.mid').read_bytes(), b'export')
+
+    def exercise_update_helper(self, fail_restart):
+        install_dir, scores_dir, data = self.make_package()
+        (install_dir / '_internal').mkdir()
+        (install_dir / '_internal/old.dll').write_bytes(b'old runtime')
+        (install_dir / '个人导出.mid').write_bytes(b'export')
+        with patch('core.app_updater.urlopen', return_value=Response(data)):
+            prepared = self.updater.prepare_update(self.release(data), install_dir, scores_dir)
+        self.addCleanup(prepared.cleanup)
+        config = json.loads(prepared.config_path.read_text(encoding='utf-8'))
+        config['process_id'] = 2147483647  # Do not wait for the test process.
+        prepared.config_path.write_text(json.dumps(config), encoding='utf-8')
+        # Run the real file transaction against a temporary directory only.
+        # Stub process startup so the test never invokes a generated executable.
+        stub = "throw 'restart failed'" if fail_restart else 'return'
+        script = prepared.script_path.read_text(encoding='utf-8-sig')
+        prepared.script_path.write_text(
+            'function Start-Process($FilePath, $WorkingDirectory) { ' + stub + ' }\n' + script,
+            encoding='utf-8-sig')
+        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        result = subprocess.run(
+            [str(powershell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+             '-File', str(prepared.script_path), str(prepared.config_path)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, int(fail_restart), result.stderr)
+        self.assertEqual((install_dir / '个人导出.mid').read_bytes(), b'export')
+        self.assertIn('TITLE=custom', (scores_dir / 'custom.txt').read_text(encoding='utf-8'))
+        self.assertIn('TITLE=local conflict', (scores_dir / 'new.txt').read_text(encoding='utf-8'))
+        self.assertEqual((scores_dir / '.update-backups/previous.txt').read_bytes(), b'backup')
+        self.assertEqual((install_dir / 'HarmonicaPlayer.exe').read_bytes(),
+                         b'old executable' if fail_restart else b'new executable')
+        self.assertEqual((install_dir / '_internal/old.dll').exists(), fail_restart)
+        self.assertEqual((install_dir / '_internal/python312.dll').exists(), not fail_restart)
+        self.assertIn('TITLE=old' if fail_restart else 'TITLE=new',
+                      (scores_dir / 'built-in.txt').read_text(encoding='utf-8'))
+        self.assertEqual(Path(config['log_path']).exists(), fail_restart)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows update helper only')
+    def test_update_helper_preserves_files_beside_the_executable(self):
+        self.exercise_update_helper(fail_restart=False)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows update helper only')
+    def test_update_helper_restores_owned_files_if_restart_fails(self):
+        self.exercise_update_helper(fail_restart=True)
 
     def test_prepare_preserves_case_variant_local_score(self):
         install_dir, scores_dir, data = self.make_package()

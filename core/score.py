@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from collections.abc import Iterable
@@ -18,6 +19,12 @@ from .midi_preprocess import (
 SCORE_SUFFIXES = (*MIDI_SUFFIXES, '.txt')
 _NOTE_OFFSETS = (0, 2, 4, 5, 7, 9, 11)
 _TXT_TOKEN = re.compile(r'([b#^]*)([0-8i])(-*)', re.IGNORECASE)
+# Accept Chinese IME punctuation without folding unrelated glyphs (e.g. ①)
+# or rewriting the title supplied by the user.
+_TXT_SYMBOLS = str.maketrans({
+    **{code: code - 0xFEE0 for code in range(ord('！'), ord('～') + 1)},
+    '♯': '#', '−': '-',
+})
 _ARTIST_GENERIC = re.compile(
     r'三角洲|口琴|适配|演奏|单轨|单音|片段|副歌|简化|完整版|完美版|简洁版|调教|'
     r'ff14|vocaloid|midi|^(?:版|伴奏|旋律|主旋律|独奏|合奏|精选|合集|改编|纯音乐)$',
@@ -59,9 +66,7 @@ def load_score(
         return load_midi(
             path, options=midi_options, cache_dir=cache_dir, source_sha256=source_sha256,
         )
-    score = load_txt(path)
-    score.source_sha256 = source_sha256
-    return score
+    return load_txt(path, source_sha256=source_sha256)
 
 
 def is_midi_path(path: str | Path) -> bool:
@@ -154,33 +159,40 @@ def _to_score_event(event: MidiNoteEvent) -> ScoreEvent:
     )
 
 
-def load_txt(path: str | Path) -> Score:
+def load_txt(path: str | Path, *, source_sha256: str | None = None) -> Score:
     path = Path(path)
-    text = path.read_text(encoding='utf-8-sig')
+    snapshot = path.read_bytes()
+    source_hash = hashlib.sha256(snapshot).hexdigest()
+    if source_sha256 is not None and source_hash != source_sha256:
+        raise ValueError('曲谱文件已变化，请重新选择后再解析')
+    try:
+        text = snapshot.decode('utf-8-sig')
+    except UnicodeDecodeError as exc:
+        raise ValueError('简谱 TXT 无法读取，请将文件另存为 UTF-8 编码') from exc
     title = path.stem
     bpm = 100
     grid = 1
     body: list[tuple[int, str]] = []
 
     for line_number, raw in enumerate(text.splitlines(), 1):
-        line = raw.split('//', 1)[0].strip()
+        line = re.split(r'[/／]{2}', raw, maxsplit=1)[0].strip()
         if not line:
             continue
-        header, equals, value = line.partition('=')
-        header = header.strip().upper()
-        if equals and header == 'TITLE':
-            title = value.strip() or title
-        elif equals and header == 'BPM':
+        fields = re.split('[=＝]', line, maxsplit=1)
+        header = fields[0].translate(_TXT_SYMBOLS).strip().upper() if len(fields) == 2 else ''
+        if header == 'TITLE':
+            title = fields[1].strip() or title
+        elif header == 'BPM':
             try:
-                tempo_value = float(value.strip())
+                tempo_value = float(fields[1].translate(_TXT_SYMBOLS))
             except ValueError as exc:
                 raise ValueError(f'第 {line_number} 行的 BPM 必须是数字') from exc
             if not isfinite(tempo_value):
                 raise ValueError(f'第 {line_number} 行的 BPM 必须是有限数字')
             bpm = round(max(20, min(300, tempo_value)))
-        elif equals and header == 'GRID':
+        elif header == 'GRID':
             try:
-                grid = max(1, min(16, int(value.strip())))
+                grid = max(1, min(16, int(fields[1].translate(_TXT_SYMBOLS))))
             except ValueError as exc:
                 raise ValueError(f'第 {line_number} 行的 GRID 必须是整数') from exc
         elif re.match(r'@format(?:\s|=|$)', line, re.IGNORECASE):
@@ -196,10 +208,13 @@ def load_txt(path: str | Path) -> Score:
     last_event: ScoreEvent | None = None
 
     for line_number, line in body:
-        for token in line.replace('|', ' ').split():
+        for original in re.split(r'[\s|｜]+', line):
+            if not original:
+                continue
+            token = original.translate(_TXT_SYMBOLS)
             if set(token) == {'-'}:
                 if cursor == 0:
-                    raise ValueError(f'第 {line_number} 行的 {token!r} 前需要有音符或休止符')
+                    raise ValueError(f'第 {line_number} 行的 {original!r} 前需要有音符或休止符')
                 extension = len(token) * unit
                 if last_event is not None:
                     last_event.duration += extension
@@ -207,7 +222,7 @@ def load_txt(path: str | Path) -> Score:
                 continue
             match = _TXT_TOKEN.fullmatch(token)
             if not match:
-                raise ValueError(f'第 {line_number} 行含有无法识别的记号 {token!r}')
+                raise ValueError(f'第 {line_number} 行含有无法识别的记号 {original!r}')
             prefix, symbol, trailing = match.groups()
             prefix, symbol = prefix.lower(), symbol.lower()
             duration = (1 + len(trailing)) * unit
@@ -227,4 +242,4 @@ def load_txt(path: str | Path) -> Score:
     if not events:
         raise ValueError('TXT 中没有可解析的音符（支持 1-7、8/i、b 降调、^ 升调、# 半音、0 休止、- 延长）')
 
-    return Score(name=title, events=events, length=cursor)
+    return Score(name=title, events=events, length=cursor, source_sha256=source_hash)

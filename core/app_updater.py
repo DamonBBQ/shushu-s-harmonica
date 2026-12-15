@@ -98,7 +98,13 @@ def _read_url(
     for attempt in range(_MAX_NETWORK_ATTEMPTS):
         try:
             with urlopen(Request(url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
+                declared = response.headers.get('Content-Length')
+                expected = int(declared) if declared and declared.isdigit() else None
+                if expected is not None and expected > limit:
+                    raise UpdateError('更新数据超过允许大小，已取消更新')
                 data = response.read(limit + 1)
+                if expected is not None and len(data) < expected:
+                    raise IncompleteRead(data, expected - len(data))
         except HTTPError as exc:
             exc.close()
             if exc.code == 404 and allow_missing:
@@ -263,6 +269,7 @@ class ApplicationUpdater:
                     if digest.hexdigest() != release.sha256:
                         raise UpdateError('程序更新包 SHA-256 校验失败，已取消更新')
                 except HTTPError as exc:
+                    exc.close()
                     last_error = UpdateError(f'下载程序更新包失败：HTTP {exc.code}')
                     if exc.code not in _RETRYABLE_HTTP_STATUS or attempt + 1 == _MAX_NETWORK_ATTEMPTS:
                         raise last_error from exc
@@ -310,7 +317,12 @@ class ApplicationUpdater:
             self._extract_package(archive, extracted)
             app_dir = extracted / _PACKAGE_ROOT
             self._validate_package(app_dir, release.version)
-            self._preserve_local_scores(scores_dir, app_dir / 'scores')
+            old_scores, new_scores = self.merge_local_scores(scores_dir, app_dir / 'scores')
+
+            # Only move application-owned entries, even if the user extracted the
+            # application directly into a folder containing unrelated documents.
+            app_files = ['HarmonicaPlayer.exe', '_internal', 'app-version.txt',
+                         f'scores/{SCORE_MANIFEST_NAME}']
 
             backup_dir = staging_dir.with_name(f'{staging_dir.name}-backup')
             log_path = install_dir.parent / '.HarmonicaPlayer-update.log'
@@ -322,6 +334,8 @@ class ApplicationUpdater:
                 'backup_dir': str(backup_dir),
                 'staging_dir': str(staging_dir),
                 'log_path': str(log_path),
+                'previous_paths': app_files + [f'scores/{name}' for name in sorted(old_scores)],
+                'incoming_paths': app_files + [f'scores/{name}' for name in sorted(new_scores)],
             }), encoding='utf-8')
             script_path = staging_dir / 'apply-update.ps1'
             script_path.write_text(_APPLY_SCRIPT, encoding='utf-8-sig')
@@ -387,11 +401,12 @@ class ApplicationUpdater:
         ScoreUpdater(scores).bundled_score_names()
 
     @staticmethod
-    def _preserve_local_scores(scores_dir: Path, packaged_scores: Path) -> None:
+    def merge_local_scores(scores_dir: Path, packaged_scores: Path) -> tuple[set[str], set[str]]:
+        """保留本地曲谱，返回仅允许替换的旧版、新版内置曲目。"""
         managed = ScoreUpdater(scores_dir).managed_score_names()
         packaged_managed = ScoreUpdater(packaged_scores).managed_score_names()
         if not scores_dir.is_dir():
-            return
+            return managed, packaged_managed
         managed_casefold = {name.casefold() for name in managed}
         packaged_by_casefold = {name.casefold(): name for name in packaged_managed}
         local_conflicts: set[str] = set()
@@ -418,41 +433,57 @@ class ApplicationUpdater:
                 )
         except OSError as exc:
             raise UpdateError(f'保留本地曲谱失败：{exc}') from exc
+        return managed, packaged_managed - local_conflicts
 
 
 _APPLY_SCRIPT = r'''$ErrorActionPreference = 'Stop'
 $configPath = $args[0]
 $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-$moved = $false
+$backedUp = @()
+$installed = @()
+function Move-AppEntry($from, $to, $name) {
+    $source = Join-Path $from $name
+    $target = Join-Path $to $name
+    if ($name -eq '_internal') {
+        [IO.Directory]::Move($source, $target)
+    } else {
+        [IO.File]::Move($source, $target)
+    }
+}
+function Write-UpdateError($issue) {
+    try { $issue | Out-File -LiteralPath $config.log_path -Append -Encoding utf8 }
+    catch { } # A locked log must never prevent rollback.
+}
 try {
     $process = Get-Process -Id ([int]$config.process_id) -ErrorAction SilentlyContinue
     if ($process) { Wait-Process -Id ([int]$config.process_id) -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $config.backup_dir) { throw '更新备份目录已存在，已取消替换' }
-    Move-Item -LiteralPath $config.install_dir -Destination $config.backup_dir
-    try {
-        Move-Item -LiteralPath $config.staged_app -Destination $config.install_dir
-        $moved = $true
-    } catch {
-        Move-Item -LiteralPath $config.backup_dir -Destination $config.install_dir
-        throw
+    [IO.Directory]::CreateDirectory((Join-Path $config.backup_dir 'scores')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $config.install_dir 'scores')) | Out-Null
+    foreach ($name in $config.previous_paths) {
+        if (Test-Path -LiteralPath (Join-Path $config.install_dir $name)) {
+            Move-AppEntry $config.install_dir $config.backup_dir $name
+            $backedUp += $name
+        }
+    }
+    foreach ($name in $config.incoming_paths) {
+        Move-AppEntry $config.staged_app $config.install_dir $name
+        $installed += $name
     }
     $executable = Join-Path $config.install_dir 'HarmonicaPlayer.exe'
-    try {
-        Start-Process -FilePath $executable -WorkingDirectory $config.install_dir
-    } catch {
-        Remove-Item -LiteralPath $config.install_dir -Recurse -Force -ErrorAction SilentlyContinue
-        $moved = $false
-        Move-Item -LiteralPath $config.backup_dir -Destination $config.install_dir
-        throw
-    }
+    Start-Process -FilePath $executable -WorkingDirectory $config.install_dir
     Remove-Item -LiteralPath $config.backup_dir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $config.staging_dir -Recurse -Force -ErrorAction SilentlyContinue
 } catch {
-    if (-not $moved -and (Test-Path -LiteralPath $config.backup_dir) -and
-        -not (Test-Path -LiteralPath $config.install_dir)) {
-        Move-Item -LiteralPath $config.backup_dir -Destination $config.install_dir -ErrorAction SilentlyContinue
+    Write-UpdateError $_
+    foreach ($name in $installed) {
+        try { Move-AppEntry $config.install_dir $config.staged_app $name }
+        catch { Write-UpdateError $_ }
     }
-    $_ | Out-File -LiteralPath $config.log_path -Append -Encoding utf8
+    foreach ($name in $backedUp) {
+        try { Move-AppEntry $config.backup_dir $config.install_dir $name }
+        catch { Write-UpdateError $_ }
+    }
     exit 1
 }
 '''

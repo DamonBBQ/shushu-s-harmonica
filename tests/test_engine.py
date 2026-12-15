@@ -87,9 +87,9 @@ class PlayerTest(unittest.TestCase):
             on_progress=on_progress,
         )
 
-    def play(self, notes, **options):
+    def play(self, notes, *, countdown=0, **options):
         with patch.object(engine, 'time', self.clock):
-            self.assertTrue(self.player.play(notes, engine.PlaybackOptions(countdown=0, **options)))
+            self.assertTrue(self.player.play(notes, engine.PlaybackOptions(countdown=countdown, **options)))
             try:
                 self.assertTrue(self.idle.wait(1), 'worker did not return to idle')
             finally:
@@ -98,6 +98,61 @@ class PlayerTest(unittest.TestCase):
 
     def pressed_keys(self):
         return [(at, value) for at, action, value in self.backend.events if action == 'key_down']
+
+    def test_immediate_cancellation_unlocks_ui_before_countdown(self):
+        self.create_player()
+        run = self.player._run
+
+        def stop_before_entry(notes, options):
+            self.player.request_stop()
+            run(notes, options)
+
+        with patch.object(self.player, '_run', stop_before_entry):
+            self.play([PlayNote(0, 0.2, 0)], countdown=3)
+        self.assertEqual(self.states, [(0.0, 'idle', False)])
+        self.assertEqual(self.player.elapsed_seconds, 0)
+        self.assertEqual(self.pressed_keys(), [])
+
+    def test_bad_timing_reports_idle_without_starting_a_session(self):
+        for options in (dict(speed=0), dict(countdown=float('inf')), dict(score_length=float('nan'))):
+            with self.subTest(options=options):
+                self.create_player()
+                self.idle.clear()
+                self.logs.clear()
+                self.states.clear()
+                with patch.object(engine, 'time', self.clock):
+                    self.assertTrue(self.player.play([PlayNote(0, 0.1, 0)], engine.PlaybackOptions(**options)))
+                    try:
+                        self.assertTrue(self.idle.wait(1))
+                    finally:
+                        self.assertTrue(self.player.stop())
+                self.assertTrue(self.logs[0].startswith('播放出错'))
+                self.assertEqual(self.states, [(0.0, 'idle', False)])
+                self.assertNotIn('begin', [action for _, action, _ in self.backend.events])
+
+    def test_elapsed_time_counts_rests_at_selected_speed_but_not_countdown(self):
+        self.create_player()
+        samples = []
+        for at in (0.05, 0.15, 0.25, 0.45):
+            self.clock.call_at(at, lambda: samples.append(round(self.player.elapsed_seconds, 3)))
+        self.play([PlayNote(0.2, 0.2, 0)], speed=2, score_length=0.8, countdown=0.1)
+        self.assertEqual(samples, [0.0, 0.05, 0.15, 0.35])
+        self.assertEqual(self.player.elapsed_seconds, 0.4)
+
+    def test_elapsed_time_freezes_for_pause_and_lost_foreground(self):
+        self.create_player()
+        samples = []
+        self.clock.call_at(0.05, self.player.pause)
+        self.clock.call_at(0.10, lambda: setattr(self, 'focus', False))
+        self.clock.call_at(0.12, self.player.resume)
+        self.clock.call_at(0.20, lambda: setattr(self, 'focus', True))
+        for at in (0.08, 0.18, 0.28):
+            self.clock.call_at(at, lambda: samples.append(self.player.elapsed_seconds))
+        self.play([PlayNote(0.25, 0.1, 0)])
+        self.assertAlmostEqual(samples[0], 0.05, delta=0.006)
+        self.assertEqual(samples[0], samples[1])
+        self.assertAlmostEqual(samples[2], 0.13, delta=0.011)
+        self.assertEqual(self.player.elapsed_seconds, 0.35)
 
     def test_stop_between_progress_and_dispatch(self):
         at_progress = threading.Event()
@@ -182,6 +237,26 @@ class PlayerTest(unittest.TestCase):
         self.assertEqual(self.pressed_keys(), [(0.012, 0)])
         self.assertFalse(any('已跳过' in log for log in self.logs))
 
+    def test_repaired_note_can_use_idle_slack_without_delaying_next_note(self):
+        def late_callback(index, *_args):
+            if index == 1:
+                self.clock.now += 0.001
+
+        self.create_player(on_progress=late_callback)
+        self.play([PlayNote(0, 0.104, 0), PlayNote(0.2, 0.2, 1)], speed=2)
+        self.assertEqual(self.pressed_keys(), [(0.013, 0), (0.112, 1)])
+        self.assertIn((0.053, 'key_up', 0), self.backend.events)
+
+    def test_repaired_note_does_not_borrow_time_from_next_note(self):
+        def late_callback(index, *_args):
+            if index == 1:
+                self.clock.now += 0.001
+
+        self.create_player(on_progress=late_callback)
+        self.play([PlayNote(0, 0.052, 0), PlayNote(0.052, 0.1, 1)])
+        self.assertEqual(self.pressed_keys(), [(0.064, 1)])
+        self.assertIn('已跳过 1 个可用演奏时间不足的音符', self.logs)
+
     def test_finish_waits_for_trailing_rest_at_selected_speed(self):
         self.create_player()
         self.play([PlayNote(0, 0.16, 0)], speed=2, score_length=0.4)
@@ -191,10 +266,15 @@ class PlayerTest(unittest.TestCase):
 
     def test_loop_waits_for_trailing_rest_and_intermission(self):
         self.create_player()
+        samples = []
+        for at in (0.5, 1.25):
+            self.clock.call_at(at, lambda: samples.append(round(self.player.elapsed_seconds, 3)))
         self.clock.call_at(1.3, self.player.request_stop)
         self.play([PlayNote(0, 0.08, 0)], loop=True, score_length=0.4)
 
         self.assertEqual(self.pressed_keys(), [(0.012, 0), (1.212, 0)])
+        self.assertEqual(samples, [0.4, 0.05])
+        self.assertEqual(self.player.elapsed_seconds, 0)
 
 
 if __name__ == '__main__':

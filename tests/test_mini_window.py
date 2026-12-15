@@ -4,7 +4,7 @@ import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 from unittest.mock import Mock, patch
 
 import mido
@@ -106,6 +106,192 @@ class MiniWindowTest(unittest.TestCase):
         item = library.item(row)
         QTest.mouseClick(library.viewport(), Qt.LeftButton, pos=library.visualItemRect(item).center())
         self.assertFalse(library.isVisible())
+
+    def test_theme_persists_and_is_applied_to_main_mini_and_chart(self):
+        from ui.theme import DARK, LIGHT
+        w = self.window
+        selected = w._selected_path()
+        self.assertEqual(w.combo_theme.currentData(), 'system')
+        for mode, colors in (('light', LIGHT), ('dark', DARK)):
+            w.combo_theme.setCurrentIndex(w.combo_theme.findData(mode))
+            self.app.processEvents()
+            self.assertEqual(w._selected_path(), selected)
+            self.assertEqual(w._colors, colors)
+            self.assertEqual(w._mini._colors, colors)
+            self.assertEqual(w.track_progress.colors, colors)
+            self.assertEqual(w._score_delegate.colors, colors)
+            self.assertEqual(w._settings.value('appearance/theme'), mode)
+        self.assertEqual(self.open_window().combo_theme.currentData(), 'dark')
+
+    def test_layout_and_type_at_small_window_size(self):
+        w = self.window
+        w.resize(852, 630)
+        w.btn_mini.click()
+        w._mini._choose.click()
+        self.app.processEvents()
+        for control in (w.list_scores, w.btn_play, w.spin_transpose, w._mini._action, w._mini._library):
+            self.assertGreaterEqual(control.font().pixelSize(), 16)
+        for label in (w.lbl_library_summary, w.lbl_info, w.lbl_elapsed, w._mini._progress):
+            self.assertGreaterEqual(label.font().pixelSize(), 12)
+        buttons = (w._mini._choose, w._mini._previous, w._mini._action, w._mini._next, w._mini._stop)
+        for button in buttons:
+            self.assertGreaterEqual(button.width(), button.fontMetrics().horizontalAdvance(button.text()))
+            self.assertTrue(w._mini.rect().contains(button.geometry()))
+        w._mini.restore_requested.emit()
+        self.app.processEvents()
+        self.assertGreaterEqual(w.btn_play.height(), 40)
+        self.assertGreaterEqual(w.track_progress.height(), 44)
+        self.assertGreaterEqual(w.list_scores.height(), 126)
+        self.assertEqual(w.list_scores.font().pixelSize(), 16)
+        self.assertFalse(w.list_scores.alternatingRowColors())
+
+    def test_navigation_stays_in_filter_and_skips_group_headers(self):
+        w = self.window
+        paths = [self.write_score(f'{n} - 周杰伦.txt') for n in ('一', '二', '三')]
+        w.edit_score_search.setText('周杰伦')
+        self.assertEqual(w.list_scores.count(), 4)
+        w.btn_previous.click()
+        self.assertEqual(w.list_scores.currentRow(), 3)
+        self.assertIn(w._selected_path(), paths)
+        w.btn_mini.click()
+        w._mini._next.click()
+        self.assertEqual(w.list_scores.currentRow(), 1)
+        self.assertIsNone(w._player)
+        w._mini.restore_requested.emit()
+        w.edit_score_search.setText('一 - 周杰伦')
+        self.assertFalse(w.btn_previous.isEnabled())
+        self.assertFalse(w._mini._next.isEnabled())
+        self.wait_for(lambda: not w._reading)
+
+    def test_reset_updates_chart_and_only_resets_current_song(self):
+        w = self.window
+        w.slider_speed.setValue(200)
+        self.assertEqual(w.track_progress.maximum(), 2000)
+        self.assertEqual(w.lbl_duration.text(), '00:02')
+        w.btn_next.click()
+        self.wait_for(w.btn_play.isEnabled)
+        w.spin_transpose.setValue(5)
+        w.slider_speed.setValue(50)
+        w.btn_reset.click()
+        self.assertEqual(w.spin_transpose.value(), 0)
+        self.assertEqual(w.slider_speed.value(), 100)
+        self.assertEqual(w.track_progress.maximum(), 4000)
+        w.btn_previous.click()
+        self.assertEqual(w.slider_speed.value(), 200)
+
+    def test_time_axis_preserves_silence_and_survives_large_midi_rests(self):
+        w = self.window
+        notes = w._plan[1]
+        chart = w.track_progress
+        chart.set_score(notes, 8, 1)
+        self.assertEqual(chart.bins, [1, 0, 0, 1, 0, 0, 0, 0])
+        chart.set_elapsed(4)
+        self.assertEqual(chart.value(), 4000)
+        self.assertEqual(chart.maximum(), 8000)
+        chart.set_score(notes, 4_000_000, 1)
+        chart.set_elapsed(2_000_000)
+        self.assertAlmostEqual(chart.value() / chart.maximum(), .5)
+
+    def test_import_from_favorites_reveals_new_track_even_in_collapsed_group(self):
+        w = self.window
+        for n in ('一', '二', '三'):
+            self.write_score(f'{n} - 周杰伦.txt')
+        w._refresh_scores()
+        w._toggle_group('周杰伦')
+        w.library_tabs.setCurrentIndex(1)
+        with TemporaryDirectory() as other:
+            score = Path(other) / '四 - 周杰伦.txt'
+            score.write_text('1 2 3', encoding='utf-8')
+            w._import_scores([score])
+        self.wait_for(w.btn_play.isEnabled)
+        self.assertFalse(w._favorites_only)
+        self.assertNotIn('周杰伦', w._collapsed_groups)
+        self.assertEqual(w._selected_path().name, score.name)
+        self.wait_for(lambda: not w._reading)
+
+    def test_reimport_deleted_bundled_song_as_local_and_preserve_on_update(self):
+        w = self.window
+        manifest = self.scores_dir / '.git-scores.json'
+        manifest.write_text('{"version":1, "scores":["a.txt","b.txt"]}', encoding='utf-8')
+        w._refresh_scores()
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
+            w.btn_delete.click()
+        with TemporaryDirectory() as other:
+            song = Path(other) / 'a.txt'
+            song.write_text('TITLE=我的版本\n1 2 3', encoding='utf-8')
+            w._import_scores([song])
+        self.wait_for(lambda: w.btn_play.isEnabled() and not w._reading)
+        self.assertEqual(w.lbl_track.text(), '我的版本')
+        self.assertEqual(w._score_source(w._selected_path()), 'local')
+        self.assertEqual(json.loads(manifest.read_text(encoding='utf-8'))['scores'], ['b.txt'])
+
+    def test_pending_double_click_requires_same_song_and_can_be_cancelled(self):
+        w = self.window
+        with patch.object(w, '_read_score'), patch.object(w, '_start_play') as start:
+            w.list_scores.setCurrentRow(1)
+            key = w._score_request
+            w._on_score_double_clicked(w.list_scores.currentItem())
+            w._dispatch_hotkey(main_window.HOTKEY_EMERGENCY)
+            w._on_score_read(key, main_window.load_score(key[0]), None)
+            start.assert_not_called()
+            w.list_scores.setCurrentRow(2)
+            key = w._score_request
+            w._on_score_double_clicked(w.list_scores.currentItem())
+            w.list_scores.setCurrentRow(0)
+            w._on_score_read(key, main_window.load_score(key[0]), None)
+            start.assert_not_called()
+            self.assertEqual(w.lbl_track.text(), '第一首')
+            fourth = self.write_score('fourth.txt')
+            w._refresh_scores(fourth)
+            key = w._score_request
+            w._on_score_double_clicked(w.list_scores.currentItem())
+            w._on_score_read(key, main_window.load_score(key[0]), None)
+            start.assert_called_once()
+
+    def test_emergency_cancels_start_queued_by_hotkey_thread(self):
+        w = self.window
+
+        def send_shortcuts():
+            w._dispatch_hotkey(main_window.HOTKEY_START_STOP)
+            w._dispatch_hotkey(main_window.HOTKEY_EMERGENCY)
+
+        worker = Thread(target=send_shortcuts)
+        worker.start()
+        worker.join(timeout=1)
+        self.assertFalse(worker.is_alive())
+        self.app.processEvents()
+        self.assertIsNone(w._player)
+        self.assertEqual(w._state, 'idle')
+
+    def test_group_headers_do_not_steal_current_song_on_click_or_arrow_keys(self):
+        w = self.window
+        for name in ('一', '二', '三'):
+            self.write_score(f'{name} - 周杰伦.txt')
+        w._refresh_scores()
+        library = w.list_scores
+        library.setCurrentRow(2)
+        self.wait_for(w.btn_play.isEnabled)
+        header = library.item(3)
+        self.assertIsNotNone(header.data(main_window._SCORE_GROUP_ROLE))
+        for _ in range(2):
+            QTest.mouseClick(library.viewport(), Qt.LeftButton, pos=library.visualItemRect(library.item(3)).center())
+            self.assertEqual(library.currentRow(), 2)
+        library.setFocus()
+        QTest.keyClick(library, Qt.Key_Down)
+        self.assertEqual(library.currentRow(), 4)
+        QTest.keyClick(library, Qt.Key_Up)
+        self.assertEqual(library.currentRow(), 2)
+        self.wait_for(lambda: not w._reading)
+
+    def test_delete_in_search_field_does_not_delete_music(self):
+        w = self.window
+        w.edit_score_search.setFocus()
+        w.edit_score_search.setText('a')
+        w.edit_score_search.setCursorPosition(0)
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.No) as confirm:
+            QTest.keyClick(w.edit_score_search, Qt.Key_Delete)
+        confirm.assert_not_called()
+        self.assertEqual(w.edit_score_search.text(), '')
 
     def test_switch_song_and_restore_opacity_and_position(self):
         mini = self.window._mini
@@ -834,6 +1020,8 @@ class MiniWindowTest(unittest.TestCase):
         table = dialog.findChild(main_window.QTableWidget, 'midiAdaptCandidateTable')
         self.assertEqual(table.rowCount(), 2)
         self.assertEqual(table.columnCount(), 9)
+        self.assertFalse(table.showGrid())
+        self.assertTrue(table.verticalHeader().isHidden())
         self.assertEqual(table.horizontalHeaderItem(5).text(), '起音')
         preview = dialog.findChild(main_window.QLabel, 'midiAdaptPreview')
         self.assertIn('自动选择 +12', preview.text())
@@ -904,7 +1092,10 @@ class MiniWindowTest(unittest.TestCase):
         with patch.object(main_window, 'PlaybackOptions', side_effect=self.without_countdown):
             action.click()
         self.wait_for(lambda: window._state == 'playing' and window.track_progress.value() > 0)
-        self.assertEqual(window.track_progress.maximum(), 2)
+        # At 60 BPM two notes span four beats. The progress unit is now ms.
+        self.assertEqual(window.track_progress.maximum(), 4000)
+        self.assertEqual(sum(window.track_progress.bins), 2)
+        self.assertEqual(window.lbl_duration.text(), '00:04')
         player = window._player
         self.assertTrue(window._mini.findChild(QPushButton, 'miniChoose').isEnabled())
         action.click()

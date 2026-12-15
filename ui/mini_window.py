@@ -1,43 +1,23 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QCloseEvent, QGuiApplication, QHideEvent, QMouseEvent, QResizeEvent, QScreen
+from PySide6.QtGui import QBrush, QColor, QCloseEvent, QGuiApplication, QHideEvent, QMouseEvent, QScreen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy,
+    QAbstractItemView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
     QSlider, QVBoxLayout, QWidget,
 )
 
-from .theme import MINI_WINDOW_STYLE, state_color
+from .theme import Colors, LIGHT, palette, stylesheet
+from .widgets import ElidedLabel
 
 MIN_OPACITY = 35
 MAX_OPACITY = 100
 DEFAULT_OPACITY = 85
 
 
-class _ElidedLabel(QLabel):
-    def __init__(self):
-        super().__init__()
-        self._full_text = ''
-        self.setTextFormat(Qt.PlainText)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
-
-    def set_full_text(self, text: str) -> None:
-        self._full_text = text
-        self.setAccessibleName(text)
-        self._refresh_text()
-
-    def _refresh_text(self) -> None:
-        width = max(0, self.contentsRect().width())
-        self.setText(self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, width))
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        self._refresh_text()
-
-
 class MiniWindow(QWidget):
     score_selected = Signal(int)
+    step_requested = Signal(int)
     group_toggled = Signal(str)
     play_requested = Signal()
     pause_requested = Signal()
@@ -53,7 +33,8 @@ class MiniWindow(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)
         self.setAttribute(Qt.WA_StyledBackground)
-        self.setFixedWidth(356)
+        self.setFixedWidth(388)
+        self._state = 'idle'
         self._drag_offset: QPoint | None = None
         self._pause_action = False
         self._library_titles: list[str] = []
@@ -61,11 +42,12 @@ class MiniWindow(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(7)
+        layout.setSpacing(8)
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        self._title = _ElidedLabel()
+        self._title = ElidedLabel()
+        self._title.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._title.setObjectName('miniTitle')
         header.addWidget(self._title, 1)
         restore = self._button('主窗口', 'miniRestore')
@@ -79,15 +61,20 @@ class MiniWindow(QWidget):
         self._status = QLabel()
         self._status.setObjectName('miniStatus')
         self._status.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self._progress = _ElidedLabel()
+        self._progress = ElidedLabel()
+        self._progress.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._progress.setObjectName('miniProgress')
         self._progress.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         details.addWidget(self._status)
         details.addWidget(self._progress, 1)
+        self._time = QLabel()
+        self._time.setObjectName('miniProgress')
+        self._time.setAttribute(Qt.WA_TransparentForMouseEvents)
+        details.addWidget(self._time)
         layout.addLayout(details)
 
         controls = QHBoxLayout()
-        controls.setSpacing(6)
+        controls.setSpacing(8)
         self._choose = self._button('选曲', 'miniChoose')
         self._choose.setCheckable(True)
         self._choose.setToolTip('展开曲库')
@@ -96,9 +83,15 @@ class MiniWindow(QWidget):
         self._stop = self._button('停止', 'miniStop')
         self._action.clicked.connect(self._request_action)
         self._stop.clicked.connect(self.stop_requested)
-        controls.addWidget(self._choose, 1)
+        self._previous = self._button('上一首', 'miniPrevious')
+        self._next = self._button('下一首', 'miniNext')
+        self._previous.clicked.connect(lambda: self.step_requested.emit(-1))
+        self._next.clicked.connect(lambda: self.step_requested.emit(1))
+        controls.addWidget(self._choose)
+        controls.addWidget(self._previous)
         controls.addWidget(self._action, 2)
-        controls.addWidget(self._stop, 1)
+        controls.addWidget(self._next)
+        controls.addWidget(self._stop)
         layout.addLayout(controls)
 
         footer = QHBoxLayout()
@@ -136,10 +129,31 @@ class MiniWindow(QWidget):
         self._library.hide()
         layout.addWidget(self._library)
 
-        self.setStyleSheet(MINI_WINDOW_STYLE)
+        self.apply_theme(LIGHT)
         self.set_snapshot('', '空闲', '就绪', can_select=False,
                           can_play=False, can_pause=False, can_stop=False, state='idle')
         self.set_opacity(DEFAULT_OPACITY)
+
+    def apply_theme(self, colors: Colors) -> None:
+        self._colors = colors
+        self.setPalette(palette(colors))
+        self.setStyleSheet(stylesheet(colors))
+        self._status.setStyleSheet(f'color: {colors.state(self._state)};')
+        for row in range(self._library.count()):
+            item = self._library.item(row)
+            if item.data(Qt.UserRole) is None:
+                self._style_group(item)
+
+    def _style_group(self, item):
+        item.setForeground(QBrush(QColor(self._colors.text)))
+        item.setBackground(QBrush(QColor(self._colors.fill)))
+
+    def set_step_enabled(self, enabled: bool) -> None:
+        self._previous.setEnabled(enabled)
+        self._next.setEnabled(enabled)
+
+    def set_clock(self, elapsed: str, duration: str) -> None:
+        self._time.setText(f'{elapsed} / {duration}')
 
     @staticmethod
     def _button(label: str, name: str) -> QPushButton:
@@ -152,9 +166,11 @@ class MiniWindow(QWidget):
                      can_play: bool, can_pause: bool, can_stop: bool,
                      state: str) -> None:
         self._title.set_full_text(title or '未选曲谱')
-        self._status.setText(status)
-        self._status.setStyleSheet(f'color: {state_color(state)};')
-        self._progress.set_full_text(progress)
+        self._status.setText('已暂停' if state == 'paused' else status)
+        if self._state != state:
+            self._state = state
+            self._status.setStyleSheet(f'color: {self._colors.state(state)};')
+        self._progress.set_full_text('就绪' if progress == '音符密度' else progress)
         self._choose.setEnabled(can_select)
         if not can_select and not self._library.isHidden():
             self._set_picker_visible(False)
@@ -186,15 +202,14 @@ class MiniWindow(QWidget):
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
-                    item.setForeground(QBrush(QColor('#DFEAF8')))
-                    item.setBackground(QBrush(QColor('#20334C')))
+                    self._style_group(item)
                 else:
                     item.setData(Qt.UserRole, row)
                 self._library.addItem(item)
             if titles:
                 self._library.ensurePolished()
                 row_height = self._library.sizeHintForRow(0)
-                self._library.setFixedHeight(min(168, row_height * min(5, len(titles)) + 14))
+                self._library.setFixedHeight(min(204, row_height * min(5, len(titles)) + 2 * self._library.frameWidth()))
         selected_item = self._library.item(selected_row) if 0 <= selected_row < len(titles) else None
         if selected_item is not None and selected_item.data(Qt.UserRole) is None:
             selected_item = next(

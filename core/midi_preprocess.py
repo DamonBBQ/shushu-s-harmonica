@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 import mido
 
-MIDI_PREPROCESS_VERSION = '7'
+MIDI_PREPROCESS_VERSION = '8'
 MIDI_SUFFIXES = ('.mid', '.midi', '.mdi', '.rmi')
 _MAX_MIDI_BYTES = 64 * 1024 * 1024
 _SMPTE_FRAME_RATES = {
@@ -163,17 +163,20 @@ class MidiAnalysisResult:
     max_polyphony: int = 0
 
     @property
+    def effective_tempos(self) -> tuple[tuple[int, int], ...]:
+        # Preserve metadata for export, but use only the last tempo per tick
+        # for timing. A delayed first event starts with MIDI's default 120 BPM.
+        changes = {0: 500_000}
+        changes.update(self.tempo_changes)
+        return tuple(changes.items())
+
+    @property
     def initial_bpm(self) -> float:
-        initial = 120.0
-        for tick, tempo in self.tempo_changes:
-            if tick != 0:
-                break
-            initial = round(60_000_000 / tempo, 2)
-        return initial
+        return round(60_000_000 / self.effective_tempos[0][1], 2)
 
     @property
     def bpm_range(self) -> tuple[float, float]:
-        values = [60_000_000 / tempo for _, tempo in self.tempo_changes] or [120.0]
+        values = [60_000_000 / tempo for _, tempo in self.effective_tempos]
         return round(min(values), 2), round(max(values), 2)
 
     @property
@@ -255,9 +258,17 @@ def preprocess_midi(
         if cached is not None:
             return cached
 
-    midi = mido.MidiFile(file=io.BytesIO(_midi_payload(snapshot)))
+    payload = _midi_payload(snapshot)
+    try:
+        midi = mido.MidiFile(file=io.BytesIO(payload))
+    except EOFError as exc:
+        raise ValueError('MIDI 文件不完整，请重新下载或导出') from exc
+    except (OSError, ValueError, IndexError) as exc:
+        raise ValueError(f'MIDI 数据无法解析，请检查文件格式：{exc}') from exc
     if midi.type == 2:
         raise ValueError('不支持 type 2（异步多轨）MIDI 文件')
+    if midi.type not in (0, 1):
+        raise ValueError(f'不支持 type {midi.type} 的 MIDI 文件，仅支持 type 0 和 type 1')
     _smpte_parameters(midi.ticks_per_beat)
 
     streams, tempo_events, track_end = _parse_streams(midi)
@@ -399,6 +410,29 @@ def _midi_metadata(midi: mido.MidiFile) -> tuple[
     )
 
 
+def _track_name(value: str) -> str:
+    # SMF carries no reliable text encoding. mido's Latin-1 default preserves
+    # byte values so each track can be decoded independently.
+    value = value.rstrip('\x00')
+    if value.isascii() or any(ord(char) > 255 for char in value):
+        return value.strip()
+    raw = value.encode('latin1')
+    utf8 = raw.decode('utf-8-sig', errors='replace')
+    # Some editors truncate individual UTF-8 characters. Keep recognizable
+    # text if intact Chinese or Japanese characters clearly predominate.
+    damaged = utf8.count('\ufffd')
+    if not damaged or sum('\u3040' <= char <= '\u9fff' for char in utf8) > 2 * damaged:
+        return utf8.strip()
+    try:
+        chinese = raw.decode('gbk')
+    except UnicodeDecodeError:
+        return value.strip()
+    # A single accented Latin character followed by ASCII can mimic GBK.
+    if sum('\u4e00' <= char <= '\u9fff' for char in chinese) >= 2:
+        return chinese.strip()
+    return value.strip()
+
+
 def _parse_streams(midi: mido.MidiFile) -> tuple[list[_Stream], list[tuple[int, int, int, int]], int]:
     streams: dict[tuple[int, int], _Stream] = {}
     programs: dict[tuple[int, int], int] = {}
@@ -412,7 +446,7 @@ def _parse_streams(midi: mido.MidiFile) -> tuple[list[_Stream], list[tuple[int, 
         track_name = ''
         for message in track:
             if message.type in ('track_name', 'set_track_name') and message.name.strip():
-                track_name = message.name.strip()
+                track_name = _track_name(message.name)
         track_names.append(track_name)
 
     def timed_messages(track_index: int, track):
@@ -425,6 +459,8 @@ def _parse_streams(midi: mido.MidiFile) -> tuple[list[_Stream], list[tuple[int, 
     for tick, track_index, message_index, message in merged:
         track_end = max(track_end, tick)
         if message.type == 'set_tempo':
+            if message.tempo <= 0:
+                raise ValueError(f'MIDI 速度无效：第 {track_index + 1} 轨 tick {tick} 的 tempo 必须大于 0')
             tempo_events.append((tick, track_index, message_index, message.tempo))
         elif message.type == 'program_change' and message.channel != 9:
             programs[(track_index, message.channel)] = message.program
@@ -700,9 +736,10 @@ def _monophonicize(notes: list[MidiNoteEvent]) -> list[MidiNoteEvent]:
     previous_pitch: int | None = None
     for index, group in enumerate(groups):
         next_center = centers[index + 1] if index + 1 < len(centers) else None
+        lowest_pitch = min(item.pitch for item in group)
         ranked = sorted(
             group,
-            key=lambda note: _chord_note_score(note, group, previous_pitch, next_center),
+            key=lambda note: _chord_note_score(note, lowest_pitch, previous_pitch, next_center),
             reverse=True,
         )
         selected = ranked[0]
@@ -717,12 +754,11 @@ def _monophonicize(notes: list[MidiNoteEvent]) -> list[MidiNoteEvent]:
     return events
 
 
-def _chord_note_score(note: MidiNoteEvent, group: list[MidiNoteEvent],
+def _chord_note_score(note: MidiNoteEvent, lowest_pitch: int,
                       previous_pitch: int | None, next_center: float | None) -> float:
-    pitches = [item.pitch for item in group]
     register = max(0.0, 1.0 - abs(note.pitch - 72) / 36)
     score = 4.0 * note.velocity / 127 + 2.0 * register
-    score += 0.25 * (note.pitch - min(pitches))
+    score += 0.25 * (note.pitch - lowest_pitch)
     if previous_pitch is not None:
         score -= 4.0 * min(1.0, abs(note.pitch - previous_pitch) / 24)
     if next_center is not None:
@@ -802,7 +838,7 @@ def _write_cache(path: Path, result: MidiAnalysisResult):
             'track_end_tick': result.track_end_tick,
             'total_note_count': result.total_note_count,
             'max_polyphony': result.max_polyphony,
-            'events': [_event_payload(event) for event in result.events],
+            'events': [asdict(event) for event in result.events],
         }
         descriptor, temporary = tempfile.mkstemp(prefix='.midi-', suffix='.tmp', dir=path.parent)
         try:
@@ -884,14 +920,25 @@ def _read_cache(
                        or item.start < event.start - _CHORD_WINDOW - 1e-9
                        for item in event.alternatives):
                     return None
-        ticks_per_beat = payload.get('ticks_per_beat', 480)
+        ticks_per_beat = payload['ticks_per_beat']
         _smpte_parameters(ticks_per_beat)
-        tempo_changes = _tempo_changes(payload.get('tempo_changes', ()))
-        time_signatures = _time_signatures(payload.get('time_signatures', ()))
-        key_signatures = _key_signatures(payload.get('key_signatures', ()))
-        track_end_tick = _nonnegative_int(payload.get('track_end_tick', 0))
-        total_note_count = _nonnegative_int(payload.get('total_note_count', 0))
-        max_polyphony = _nonnegative_int(payload.get('max_polyphony', 0))
+        tempo_changes = _tempo_changes(payload['tempo_changes'])
+        time_signatures = _time_signatures(payload['time_signatures'])
+        key_signatures = _key_signatures(payload['key_signatures'])
+        track_end_tick = _nonnegative_int(payload['track_end_tick'])
+        total_note_count = _positive_int(payload['total_note_count'])
+        max_polyphony = _positive_int(payload['max_polyphony'])
+        if (total_note_count != sum(item.note_count for item in candidates)
+                or max_polyphony != max(item.max_polyphony for item in candidates)):
+            return None
+        if any(changes and changes[-1][0] > track_end_tick
+               for changes in (tempo_changes, time_signatures, key_signatures)):
+            return None
+        for event in events:
+            for note in (event, *event.alternatives):
+                if note.start_tick > track_end_tick or (
+                        note.end_tick is not None and note.end_tick > track_end_tick):
+                    return None
         return MidiAnalysisResult(
             name=name,
             events=events,
@@ -918,14 +965,8 @@ def _read_cache(
             total_note_count=total_note_count,
             max_polyphony=max_polyphony,
         )
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         return None
-
-
-def _event_payload(event: MidiNoteEvent) -> dict[str, Any]:
-    payload = asdict(event)
-    payload['alternatives'] = [_event_payload(item) for item in event.alternatives]
-    return payload
 
 
 def _event_from_payload(payload: Mapping[str, Any]) -> MidiNoteEvent:
@@ -933,14 +974,14 @@ def _event_from_payload(payload: Mapping[str, Any]) -> MidiNoteEvent:
     velocity = _nonnegative_int(payload['velocity'])
     start = _finite_number(payload['start'])
     duration = _finite_number(payload['duration'])
-    start_tick = _nonnegative_int(payload.get('start_tick', 0))
-    end_tick = payload.get('end_tick')
+    start_tick = _nonnegative_int(payload['start_tick'])
+    end_tick = payload['end_tick']
     if end_tick is not None:
         end_tick = _nonnegative_int(end_tick)
     if (pitch > 127 or velocity > 127 or start < 0 or duration < 0
             or end_tick is not None and end_tick < start_tick):
         raise ValueError('invalid cached MIDI event')
-    alternatives = tuple(_event_from_payload(item) for item in payload.get('alternatives', ()))
+    alternatives = tuple(_event_from_payload(item) for item in payload['alternatives'])
     return MidiNoteEvent(pitch, start, duration, velocity, start_tick, end_tick, alternatives)
 
 

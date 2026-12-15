@@ -1,0 +1,61 @@
+name: Windows x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'build_exe.bat'
+      - 'main.py'
+      - 'requirements.txt'
+      - 'core/**'
+      - 'ui/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'scores/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Run tests and package through the desktop entry point
+        shell: cmd
+        run: call build_exe.bat --no-pause
+      - name: Verify ZIP, version and frozen app startup
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: '1'
+        run: |
+          Select-String -Path build_exe.log -Pattern '^Ran .*tests','^OK'
+          python tools/publish_release.py --dry-run --repo "$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = Get-Item dist/*.zip
+          if ((Get-FileHash $zip.FullName).Hash -ne (Get-Content "$($zip.FullName).sha256").Trim()) {
+            throw 'ZIP checksum mismatch'
+          }
+          $process = Start-Process -FilePath dist/HarmonicaPlayer/HarmonicaPlayer.exe -PassThru
+          if ($process.WaitForExit(5000)) { throw "Unexpected exit code $($process.ExitCode)" }
+          $process.Kill()
+          $process.WaitForExit()
+          Write-Host 'Frozen application stayed open for five seconds.'
+      - uses: actions/upload-artifact@v6
+        with:
+          name: HarmonicaPlayer-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7

@@ -167,6 +167,46 @@ class MidiPreprocessTests(unittest.TestCase):
         result = preprocess_midi(path)
 
         self.assertAlmostEqual(result.events[0].duration, 0.5)
+        self.assertEqual(result.initial_bpm, 120)
+        self.assertEqual(result.bpm_range, (120, 120))
+        self.assertEqual(result.tempo_changes, ((0, 1_000_000), (0, 500_000)))
+
+    def test_bpm_range_includes_default_before_delayed_tempo(self):
+        midi = mido.MidiFile(ticks_per_beat=480)
+        midi.add_track().extend((
+            mido.Message('note_on', note=72),
+            mido.MetaMessage('set_tempo', tempo=1_000_000, time=480),
+            mido.Message('note_off', note=72, time=480),
+        ))
+        result = preprocess_midi(self.save(midi))
+        self.assertEqual(result.bpm_range, (60, 120))
+        self.assertAlmostEqual(result.events[0].duration, 1.5)
+
+    def test_zero_tempo_rejected_before_analysis_or_export(self):
+        midi = mido.MidiFile(ticks_per_beat=480)
+        midi.add_track().extend((
+            mido.MetaMessage('set_tempo', tempo=0),
+            mido.Message('note_on', note=72),
+            mido.Message('note_off', note=72, time=480),
+        ))
+        with self.assertRaisesRegex(ValueError, 'tempo'):
+            preprocess_midi(self.save(midi))
+
+    def test_track_names_recover_chinese_without_losing_latin1(self):
+        for name, charset in (('兰花草', 'utf-8'), ('主旋律 (MIDI)', 'gbk'), ('Mélodie', 'latin1')):
+            with self.subTest(name=name):
+                midi = mido.MidiFile(ticks_per_beat=480, charset=charset)
+                midi.add_track().extend((
+                    mido.MetaMessage('track_name', name=name),
+                    mido.Message('note_on', note=72),
+                    mido.Message('note_off', note=72, time=480),
+                ))
+                path = self.save(midi)
+                result = preprocess_midi(path, cache_dir=self.directory / 'cache')
+                cached = preprocess_midi(path, cache_dir=self.directory / 'cache')
+                self.assertTrue(cached.cache_hit)
+                self.assertEqual(result.selected.track_name, name)
+                self.assertEqual(cached.selected, result.selected)
 
     def test_smpte_frame_rates_use_absolute_time_and_ignore_tempo(self):
         cases = (
@@ -311,10 +351,11 @@ class MidiPreprocessTests(unittest.TestCase):
         self.assertNotEqual(changed.source_sha256, first.source_sha256)
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 3)
 
-        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', '8'):
+        new_version = MIDI_PREPROCESS_VERSION + '-next'
+        with patch('core.midi_preprocess.MIDI_PREPROCESS_VERSION', new_version):
             upgraded = preprocess_midi(path, cache_dir=cache_dir)
         self.assertFalse(upgraded.cache_hit)
-        self.assertEqual(upgraded.algorithm_version, '8')
+        self.assertEqual(upgraded.algorithm_version, new_version)
         self.assertEqual(len(list(cache_dir.glob('*.json'))), 4)
 
     def test_parse_uses_the_same_snapshot_as_its_content_hash(self):
@@ -387,6 +428,10 @@ class MidiPreprocessTests(unittest.TestCase):
 
         mutations = (
             lambda value: value.update(events=[]),
+            lambda value: value.pop('tempo_changes'),
+            lambda value: value['events'][0].pop('start_tick'),
+            lambda value: value.update(track_end_tick=0),
+            lambda value: value.update(total_note_count=0),
             lambda value: value['options'].update(mode='legacy'),
             lambda value: value['selected'].update(track=1),
             lambda value: value['candidates'].reverse(),
@@ -689,6 +734,23 @@ class MidiPreprocessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '不是有效的 MIDI 文件'):
             load_midi(mdi_path)
 
+    def test_truncated_or_unknown_midi_reports_an_actionable_error(self):
+        path = self.directory / 'broken.mid'
+        path.write_bytes(b'MThd')
+        with self.assertRaisesRegex(ValueError, 'MIDI 文件不完整'):
+            preprocess_midi(path)
+        midi = mido.MidiFile(type=0, ticks_per_beat=480)
+        midi.add_track().extend((
+            mido.Message('note_on', note=60),
+            mido.Message('note_off', note=60, time=480),
+        ))
+        midi.save(path)
+        payload = bytearray(path.read_bytes())
+        payload[8:10] = b'\x00\x03'
+        path.write_bytes(payload)
+        with self.assertRaisesRegex(ValueError, '不支持 type 3'):
+            preprocess_midi(path)
+
     def test_rmi_container_extracts_the_midi_data_chunk(self):
         midi = mido.MidiFile(ticks_per_beat=1000)
         track = midi.add_track()
@@ -740,7 +802,7 @@ class MidiPreprocessTests(unittest.TestCase):
         path.write_bytes(b'MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60')
         self.assertEqual(sha256_file(path), sha256_file(path))
         self.assertEqual(len(sha256_file(path)), 64)
-        self.assertEqual(MIDI_PREPROCESS_VERSION, '7')
+        self.assertTrue(MIDI_PREPROCESS_VERSION.isdigit())
 
 
 if __name__ == '__main__':

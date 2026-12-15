@@ -132,6 +132,44 @@ class MidiAdaptTests(unittest.TestCase):
         self.assertTrue(round_trip.is_smpte)
         self.assertAlmostEqual(round_trip.events[0].duration, 0.08)
 
+    def test_repaired_short_note_at_low_resolution_keeps_at_least_one_tick(self):
+        midi = mido.MidiFile(type=0, ticks_per_beat=2)
+        midi.add_track().extend((
+            mido.Message('note_on', note=60, time=4),
+            mido.Message('note_off', note=60, time=0),
+            mido.MetaMessage('end_of_track', time=4),
+        ))
+        source = self.save(midi)
+        destination = self.directory / 'coarse.mid'
+
+        result = export_harmonica_midi(source, destination)
+
+        notes = [message for message in mido.MidiFile(destination).tracks[0]
+                 if message.type in ('note_on', 'note_off')]
+        self.assertEqual(result.exported_notes, 1)
+        self.assertEqual([(m.type, m.time) for m in notes], [('note_on', 4), ('note_off', 1)])
+
+    def test_repaired_note_across_tempo_boundary_uses_effective_tempo(self):
+        midi = mido.MidiFile(type=0, ticks_per_beat=1000)
+        midi.add_track().extend((
+            mido.Message('note_on', note=60, time=320),
+            mido.Message('note_off', note=60, time=1),
+            mido.MetaMessage('set_tempo', tempo=250_000, time=79),
+            mido.MetaMessage('set_tempo', tempo=1_000_000, time=0),
+            mido.Message('note_on', note=62, time=200),
+            mido.Message('note_off', note=62, time=1),
+        ))
+        source = self.save(midi)
+        destination = self.directory / 'variable-tempo.mid'
+
+        export_harmonica_midi(source, destination)
+
+        exported = preprocess_midi(destination, MidiPreprocessOptions(short_note_strategy='keep'))
+        self.assertEqual(exported.tempo_changes, ((400, 250_000), (400, 1_000_000)))
+        self.assertEqual([(e.start_tick, e.end_tick) for e in exported.events], [(320, 440), (600, 680)])
+        for event in exported.events:
+            self.assertAlmostEqual(event.duration, 0.08)
+
     def test_export_preserves_rest_at_dropped_note_onset(self):
         for division in (480, -6360):
             with self.subTest(division=division):

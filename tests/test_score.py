@@ -66,9 +66,33 @@ class ScoreTests(unittest.TestCase):
         )
         self.assertEqual(score.length, 1.25)
 
+    def test_txt_accepts_fullwidth_notation_without_rewriting_title(self):
+        score = self.load_text(
+            'ＴＩＴＬＥ＝Ａ乐章＝１\nＢＰＭ＝１２０．０\nＧＲＩＤ＝４\n'
+            '０－｜ｂ５− ＾♯１－－－ ／／ 包含升半音\n＃４ ｜ ｉ'
+        )
+        other = self.load_text('BPM=120\nGRID=4\n0- | b5- ^#1--- #4 | i')
+        self.assertEqual(score.name, 'Ａ乐章＝１')
+        self.assertEqual(score.events, other.events)
+        self.assertEqual(score.length, other.length)
+
+    def test_txt_snapshot_rejects_replacement_after_hashing(self):
+        path = self.directory / 'example.txt'
+        first = self.load_text('1 2 3')
+        self.assertTrue(first.source_sha256)
+        self.assertEqual(load_score(path, source_sha256=first.source_sha256), first)
+        path.write_text('3 2 1', encoding='utf-8-sig')
+        with self.assertRaisesRegex(ValueError, '文件已变化'):
+            load_score(path, source_sha256=first.source_sha256)
+        path.write_bytes(b'\xff\xff')
+        with self.assertRaisesRegex(ValueError, '另存为 UTF-8'):
+            load_score(path)
+
     def test_invalid_txt_reports_line_and_token(self):
         cases = (
             ('BPM=120\n1 9 2', r'第 2 行.*9'),
+            ('BPM=120\n1 ９ 2', r'第 2 行.*９'),
+            ('BPM=120\n1 ① 2', r'第 2 行.*①'),
             ('BPM=120\n1 mistake 2', r'第 2 行.*mistake'),
             ('1\nBPM=inf', r'第 2 行.*BPM'),
             ('1\nBPM=nan', r'第 2 行.*BPM'),
@@ -257,6 +281,56 @@ class ScoreUpdaterTests(unittest.TestCase):
         manifest = json.loads((scores / '.git-scores.json').read_text(encoding='utf-8'))
         managed = ScoreUpdater(scores).bundled_score_names()
         self.assertEqual(len(manifest['scores']), len(managed))
+
+    def test_reimported_local_score_is_excluded_from_future_updates(self):
+        self.write_manifest(['被删.txt', 'keep.txt'])
+        local = self.scores_dir / '被删.TXT'
+        local.write_bytes(b'TITLE=local\n1 2 3\n')
+        self.updater.mark_local(local.name)
+        remote = (self.remote(local.name, b'TITLE=remote\n1 2\n'),)
+        with patch('core.updater._fetch_remote_scores', return_value=remote):
+            check = self.updater.check_for_updates()
+        self.assertEqual(self.updater.managed_score_names(), {'keep.txt'})
+        self.assertEqual(check.local_conflicts, (local.name,))
+        self.assertFalse(check.updates)
+        self.assertEqual(local.read_bytes(), b'TITLE=local\n1 2 3\n')
+
+    def test_mark_local_does_not_create_or_corrupt_a_manifest(self):
+        self.updater.mark_local('custom.txt')
+        self.assertFalse((self.scores_dir / '.git-scores.json').exists())
+        self.write_manifest(['existing.txt'])
+        with patch('core.updater.os.replace', side_effect=PermissionError('locked')):
+            with self.assertRaisesRegex(UpdateError, '本地曲谱'):
+                self.updater.mark_local('existing.txt')
+        self.assertEqual(self.updater.managed_score_names(), {'existing.txt'})
+
+    def test_duplicate_windows_score_names_do_not_start_an_update(self):
+        entries = [
+            {'type': 'file', 'name': name, 'size': 1, 'sha': 'a' * 40}
+            for name in ('Song.mid', 'song.MID')
+        ]
+        with patch('core.updater._read_url', return_value=json.dumps(entries).encode()):
+            with self.assertRaisesRegex(UpdateError, '重复曲目'):
+                self.updater.check_for_updates()
+        self.write_manifest(['Song.mid', 'song.MID'])
+        with self.assertRaisesRegex(UpdateError, '重复曲目'):
+            self.updater.managed_score_names()
+
+    def test_score_made_local_during_download_is_not_overwritten(self):
+        self.write_manifest(['song.txt'])
+        path = self.scores_dir / 'song.txt'
+        incoming = b'TITLE=remote\n2\n'
+
+        def download(_update):
+            path.write_bytes(b'TITLE=local\n1\n')
+            self.updater.mark_local(path.name)
+            return incoming
+
+        with patch.object(self.updater, '_download', side_effect=download):
+            with self.assertRaisesRegex(UpdateError, '清单已变化'):
+                self.updater.install_updates((self.remote(path.name, incoming),))
+        self.assertEqual(path.read_bytes(), b'TITLE=local\n1\n')
+        self.assertEqual(self.updater.managed_score_names(), set())
 
     def test_copy_bundled_scores_omits_user_songs_and_backups(self):
         self.write_manifest(['built-in.txt'])

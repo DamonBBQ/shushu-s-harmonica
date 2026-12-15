@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import os
 import tempfile
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import mido
 
-from .mapping import OCTAVE_SHIFTS, RANGE_HIGH, RANGE_LOW, OctaveFit, fit_octave
+from .mapping import OCTAVE_SHIFTS, RANGE_HIGH, RANGE_LOW, fit_octave
 from .midi_preprocess import (
     _smpte_parameters,
     MidiAnalysisResult,
@@ -133,15 +134,14 @@ def _absolute_messages(
         messages.append((tick, 0, order, mido.MetaMessage('key_signature', key=key)))
         order += 1
 
-    tempo_map = _tempo_map(analysis.tempo_changes)
+    to_tick = _tick_converter(analysis)
     for event, pitch, next_start in events:
         start_tick = event.start_tick
         if event.end_tick is not None and event.end_tick >= start_tick:
             end_tick = event.end_tick
         else:
-            end_tick = _seconds_to_tick(
-                event.start + event.duration, analysis.ticks_per_beat, tempo_map,
-            )
+            # A repaired note may be shorter than half a tick in a coarse MIDI.
+            end_tick = max(start_tick + 1, to_tick(event.start + event.duration))
         if next_start is not None:
             end_tick = min(end_tick, next_start)
         if end_tick <= start_tick:
@@ -158,42 +158,22 @@ def _absolute_messages(
     return messages
 
 
-def _tempo_map(changes: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    result: list[tuple[int, int]] = []
-    for tick, tempo in changes:
-        if result and result[-1][0] == tick:
-            result[-1] = (tick, tempo)
-        else:
-            result.append((tick, tempo))
-    if not result or result[0][0] != 0:
-        result.insert(0, (0, 500_000))
-    return result
-
-
-def _seconds_to_tick(
-    seconds: float,
-    ticks_per_beat: int,
-    tempo_map: Sequence[tuple[int, int]],
-) -> int:
-    if seconds <= 0:
-        return 0
+def _tick_converter(analysis: MidiAnalysisResult) -> Callable[[float], int]:
+    """Index tempo boundaries once instead of rescanning them for every repaired note."""
+    ticks_per_beat = analysis.ticks_per_beat
     smpte = _smpte_parameters(ticks_per_beat)
     if smpte is not None:
         frame_rate, ticks_per_frame = smpte
-        return max(1, round(seconds * frame_rate * ticks_per_frame))
-    current_tick = 0
-    current_time = 0.0
-    tempo = 500_000
-    for tick, next_tempo in tempo_map:
-        if tick > current_tick:
-            segment_end = current_time + mido.tick2second(
-                tick - current_tick, ticks_per_beat, tempo,
-            )
-            if seconds <= segment_end + 1e-9:
-                elapsed_ticks = (seconds - current_time) * ticks_per_beat * 1_000_000 / tempo
-                return current_tick + max(1, round(elapsed_ticks))
-            current_time = segment_end
-            current_tick = tick
-        tempo = next_tempo
-    elapsed_ticks = (seconds - current_time) * ticks_per_beat * 1_000_000 / tempo
-    return current_tick + max(1, round(elapsed_ticks))
+        return lambda seconds: round(seconds * frame_rate * ticks_per_frame)
+
+    tempos = analysis.effective_tempos
+    starts = [0.0]
+    for (tick, tempo), (next_tick, _) in zip(tempos, tempos[1:]):
+        starts.append(starts[-1] + mido.tick2second(next_tick - tick, ticks_per_beat, tempo))
+
+    def to_tick(seconds: float) -> int:
+        index = bisect_right(starts, seconds) - 1
+        tick, tempo = tempos[index]
+        return tick + round((seconds - starts[index]) * ticks_per_beat * 1_000_000 / tempo)
+
+    return to_tick

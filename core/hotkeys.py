@@ -36,6 +36,7 @@ class GlobalHotkeys:
         self._thread_id = 0
         self._registered: frozenset[int] | None = None
         self._closing = threading.Event()
+        self._lifecycle_lock = threading.Lock()
 
     @property
     def available(self) -> bool:
@@ -62,8 +63,13 @@ class GlobalHotkeys:
     def start(self) -> None:
         if not self.available:
             return
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._closing.clear()
+            self._registered = None
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
 
     def _run(self) -> None:
         registered: set[int] = set()
@@ -89,9 +95,9 @@ class GlobalHotkeys:
 
             while not self._closing.is_set():
                 ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                if ret <= 0:
+                if ret <= 0 or self._closing.is_set():
                     break
-                if msg.message == _WM_HOTKEY:
+                if msg.message == _WM_HOTKEY and int(msg.wParam) in registered:
                     try:
                         self._on_trigger(int(msg.wParam))
                     except Exception:
@@ -105,10 +111,13 @@ class GlobalHotkeys:
                 self._on_status()
 
     def stop(self) -> None:
-        self._closing.set()
-        thread_id = self._thread_id
-        if self.available and thread_id:
-            import ctypes
-            ctypes.windll.user32.PostThreadMessageW(thread_id, _WM_QUIT, 0, 0)
-        if self._thread is not None:
-            self._thread.join(timeout=0.25)
+        with self._lifecycle_lock:
+            self._closing.set()
+            thread = self._thread
+            if thread is None or thread is threading.current_thread():
+                return
+            thread_id = self._thread_id
+            if self.available and thread_id:
+                import ctypes
+                ctypes.windll.user32.PostThreadMessageW(thread_id, _WM_QUIT, 0, 0)
+        thread.join(timeout=0.25)

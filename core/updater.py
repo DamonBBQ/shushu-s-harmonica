@@ -67,6 +67,12 @@ def git_blob_sha(data: bytes) -> str:
     return hashlib.sha1(header + data).hexdigest()
 
 
+def _valid_score_name(name: object) -> bool:
+    return (isinstance(name, str) and Path(name).suffix.lower() in SCORE_SUFFIXES
+            and not any(char in name for char in ('/', '\\', ':', '\0'))
+            and Path(name).name == name)
+
+
 def _read_url(
     url: str,
     limit: int,
@@ -123,14 +129,18 @@ def _fetch_remote_scores() -> tuple[RemoteScore, ...]:
         raise UpdateError('GitHub 返回的更新清单格式不正确')
 
     scores: list[RemoteScore] = []
+    seen: set[str] = set()
     for entry in entries:
         if not isinstance(entry, dict) or entry.get('type') != 'file':
             continue
         name = entry.get('name')
         if not isinstance(name, str) or Path(name).suffix.lower() not in SCORE_SUFFIXES:
             continue
-        if name in ('.', '..') or '/' in name or '\\' in name or Path(name).name != name:
+        if not _valid_score_name(name):
             raise UpdateError('更新清单包含不安全的文件名，已取消更新')
+        if name.casefold() in seen:
+            raise UpdateError(f'更新清单包含重复曲目 {name}，已取消更新')
+        seen.add(name.casefold())
         blob_sha = entry.get('sha')
         size = entry.get('size')
         if not isinstance(blob_sha, str) or not _GIT_SHA.fullmatch(blob_sha):
@@ -150,6 +160,20 @@ class ScoreUpdater:
 
     def managed_score_names(self) -> set[str]:
         return self._load_managed_scores()
+
+    def mark_local(self, name: str) -> None:
+        """导入与已删除的内置曲目同名的文件时，解除其 Git 归属。"""
+        managed = self._load_managed_scores()
+        remaining = {entry for entry in managed if entry.casefold() != name.casefold()}
+        if remaining == managed:
+            return
+        try:
+            with tempfile.TemporaryDirectory(prefix='.update-', dir=self.scores_dir) as temporary:
+                staged = Path(temporary) / SCORE_MANIFEST_NAME
+                staged.write_text(self._serialize_manifest(remaining), encoding='utf-8')
+                os.replace(staged, self.scores_dir / SCORE_MANIFEST_NAME)
+        except OSError as exc:
+            raise UpdateError(f'无法将 {name} 标记为本地曲谱：{exc}') from exc
 
     def bundled_score_names(self) -> set[str]:
         managed = self._load_managed_scores()
@@ -220,6 +244,8 @@ class ScoreUpdater:
     ) -> InstallResult:
         if not updates and not removed:
             return InstallResult(installed=(), backup_dir=None)
+        if any(not _valid_score_name(update.name) for update in updates):
+            raise UpdateError('更新清单包含无效文件名，已取消更新')
         if sum(update.size for update in updates) > _MAX_TOTAL_BYTES:
             raise UpdateError('本次曲库更新超过允许的总大小，已取消下载')
         managed_scores = self._load_managed_scores()
@@ -237,7 +263,7 @@ class ScoreUpdater:
         except OSError as exc:
             raise UpdateError(f'无法准备曲库目录：{exc}') from exc
         update_names = set(target_names.values())
-        if len(update_names) != len(updates):
+        if len({name.casefold() for name in update_names}) != len(updates):
             raise UpdateError('更新清单包含重复曲目，已取消更新')
         if update_names & set(removed):
             raise UpdateError('同一曲谱不能同时更新和删除，已取消更新')
@@ -261,6 +287,9 @@ class ScoreUpdater:
                         raise UpdateError(f'下载的曲谱 {update.name} 无法解析：{exc}') from exc
                     if progress:
                         progress(index, len(updates), update.name)
+
+                if self._load_managed_scores() != managed_scores:
+                    raise UpdateError('下载期间本地曲库清单已变化，请重新检查更新')
 
                 if manifest_changed:
                     (staging / SCORE_MANIFEST_NAME).write_text(
@@ -346,10 +375,13 @@ class ScoreUpdater:
             raise UpdateError('Git 曲目清单格式不正确，已取消更新')
 
         managed: set[str] = set()
+        seen: set[str] = set()
         for name in data['scores']:
-            if (not isinstance(name, str) or Path(name).suffix.lower() not in SCORE_SUFFIXES
-                    or '/' in name or '\\' in name or Path(name).name != name):
+            if not _valid_score_name(name):
                 raise UpdateError('Git 曲目清单包含无效文件名，已取消更新')
+            if name.casefold() in seen:
+                raise UpdateError(f'Git 曲目清单包含重复曲目 {name}，已取消更新')
+            seen.add(name.casefold())
             managed.add(name)
         return managed
 

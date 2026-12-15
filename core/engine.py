@@ -54,11 +54,23 @@ class Player:
         self._resume_event.set()
         self._state = 'idle'
         self._t0 = 0.0
+        self._duration = 0.0
+        # Publish an immutable snapshot at each transition. The UI can poll it
+        # without waiting on the input worker or receiving ticks during rests.
+        self._position: tuple[float | None, float] = (None, 0.0)
 
     @property
     def active(self) -> bool:
         thread = self._thread
         return thread is not None and thread.is_alive()
+
+    @property
+    def elapsed_seconds(self) -> float:
+        """Playback time at the selected speed, excluding countdown and pauses."""
+        origin, limit = self._position
+        if origin is None:
+            return limit
+        return min(limit, max(0.0, time.perf_counter() - origin))
 
     def play(self, notes: Sequence[PlayNote], opts: PlaybackOptions | None = None) -> bool:
         with self._play_lock:
@@ -66,6 +78,7 @@ class Player:
                 return False
             self._stop_event.clear()
             self._resume_event.set()
+            self._position = (None, 0.0)
             opts = opts or PlaybackOptions()
             self._thread = threading.Thread(target=self._run, args=(list(notes), opts), daemon=True)
             self._thread.start()
@@ -98,10 +111,15 @@ class Player:
         else:
             self.resume()
 
-    def _set_state(self, state: str) -> None:
-        if state != self._state:
+    def _set_state(self, state: str, *, force: bool = False) -> None:
+        if force or state != self._state:
             self._state = state
             self._on_state(state)
+
+    def _start_clock(self, origin: float) -> None:
+        self._t0 = origin
+        self._position = (origin, self._duration)
+        self._set_state('playing')
 
     def _run(self, notes: Sequence[PlayNote], opts: PlaybackOptions) -> None:
         try:
@@ -109,34 +127,43 @@ class Player:
             speed = opts.speed
             if not math.isfinite(speed) or speed <= 0:
                 raise ValueError('播放速度必须为有限正数')
+            if not math.isfinite(opts.countdown):
+                raise ValueError('倒计时必须为有限数值')
             score_end = max(note.start + note.duration for note in notes)
             if opts.score_length is not None:
+                if not math.isfinite(opts.score_length):
+                    raise ValueError('曲谱时长必须为有限数值')
                 score_end = max(score_end, opts.score_length)
+            self._duration = score_end / speed
+            if not math.isfinite(self._duration):
+                raise ValueError('播放时长必须为有限数值')
             total = len(notes)
 
             self._countdown(max(opts.countdown, 0.0))
             self._backend.begin_session()
             while True:
-                self._t0 = time.perf_counter()
-                self._set_state('playing')
+                self._start_clock(time.perf_counter())
                 missed = 0
                 for index, note in enumerate(notes):
                     start = note.start / speed
-                    end = (note.start + note.duration) / speed
-                    if index + 1 < total:
-                        end = min(end, notes[index + 1].start / speed)
+                    next_start = notes[index + 1].start / speed if index + 1 < total else math.inf
+                    end = min((note.start + note.duration) / speed, next_start)
+                    # Repaired 52 ms notes have no wakeup margin. Allow up to
+                    # one tail gap of slack, without moving the next onset.
+                    deadline = min(next_start, max(end, start + _MIN_PLAYABLE + _GAP))
                     self._wait_on_timeline(start, opts)
                     if self._on_progress:
                         self._on_progress(index + 1, total, note)
-                    if not self._play_on_timeline(start, end, note, opts):
+                    if not self._play_on_timeline(start, end, deadline, note, opts):
                         missed += 1
 
                 if missed:
                     self._on_log(f'已跳过 {missed} 个可用演奏时间不足的音符')
-                self._wait_on_timeline(score_end / speed + (0.8 if opts.loop else 0.0), opts)
+                self._wait_on_timeline(self._duration + (0.8 if opts.loop else 0.0), opts)
                 if not opts.loop:
                     break
             self._check_stop()
+            self._position = (None, self._duration)
             self._on_log('演奏结束')
             self._set_state('finished')
         except _Stopped:
@@ -144,6 +171,8 @@ class Player:
         except Exception as exc:
             self._on_log(f'播放出错：{exc}')
         finally:
+            if self._state != 'finished':
+                self._position = (None, 0.0)
             try:
                 self._backend.release_all()
             except Exception as exc:
@@ -154,7 +183,9 @@ class Player:
                 self._on_log(f'关闭输入会话失败：{exc}')
             with self._play_lock:
                 self._thread = None
-                self._set_state('idle')
+                # An immediate stop or validation failure can precede countdown.
+                # The UI still needs a completion signal to unlock the controls.
+                self._set_state('idle', force=True)
 
     def _check_stop(self) -> None:
         if self._stop_event.is_set():
@@ -197,7 +228,10 @@ class Player:
                 return
             time.sleep(min(remaining, _POLL_INTERVAL))
 
-    def _wait_for_resume(self, pause: _Paused, opts: PlaybackOptions) -> float:
+    def _wait_for_resume(self, pause: _Paused, opts: PlaybackOptions,
+                         *, replay_from: float | None = None) -> None:
+        elapsed = max(0.0, pause.observed_at - self._t0)
+        self._position = (None, min(self._duration, elapsed))
         state = pause.state
         while state is not None:
             self._check_stop()
@@ -207,9 +241,7 @@ class Player:
             time.sleep(0.01)
             state = self._pause_state(opts)
         self._check_stop()
-        resumed_at = time.perf_counter()
-        self._set_state('playing')
-        return resumed_at
+        self._start_clock(time.perf_counter() - (elapsed if replay_from is None else replay_from))
 
     def _wait_on_timeline(self, music_time: float, opts: PlaybackOptions) -> None:
         while True:
@@ -217,21 +249,22 @@ class Player:
                 self._wait_until(self._t0 + music_time, opts)
                 return
             except _Paused as pause:
-                self._t0 += self._wait_for_resume(pause, opts) - pause.observed_at
+                self._wait_for_resume(pause, opts)
 
-    def _play_on_timeline(self, start: float, end: float, note: PlayNote,
+    def _play_on_timeline(self, start: float, end: float, deadline: float, note: PlayNote,
                           opts: PlaybackOptions) -> bool:
         if end - start + _TIME_EPSILON < _MIN_PLAYABLE:
             return False
         while True:
             try:
-                return self._play_note(self._t0 + end, note, opts)
+                return self._play_note(self._t0 + end, self._t0 + deadline, note, opts)
             except _Paused as pause:
                 # Replaying the current note preserves its attack and its place in the score.
-                self._t0 = self._wait_for_resume(pause, opts) - start
+                self._wait_for_resume(pause, opts, replay_from=start)
 
-    def _play_note(self, slot_end: float, note: PlayNote, opts: PlaybackOptions) -> bool:
-        if time.perf_counter() + _PREP + _MIN_HOLD > slot_end + _TIME_EPSILON:
+    def _play_note(self, slot_end: float, deadline: float,
+                   note: PlayNote, opts: PlaybackOptions) -> bool:
+        if time.perf_counter() + _PREP + _MIN_HOLD > deadline + _TIME_EPSILON:
             return False
         backend = self._backend
         buttons = []
@@ -250,7 +283,7 @@ class Player:
 
             self._wait_until(time.perf_counter() + _PREP, opts)
             self._check_playing(opts)
-            if time.perf_counter() + _MIN_HOLD > slot_end + _TIME_EPSILON:
+            if time.perf_counter() + _MIN_HOLD > deadline + _TIME_EPSILON:
                 return False
             self._check_stop()
             backend.key_down(note.key_index)
@@ -258,7 +291,7 @@ class Player:
 
             # Use the scheduled tail gap to absorb a late wakeup without moving the next onset.
             release_at = max(slot_end - _GAP, time.perf_counter() + _MIN_HOLD)
-            self._wait_until(min(release_at, slot_end), opts)
+            self._wait_until(min(release_at, deadline), opts)
             return True
         finally:
             self._release_note(note.key_index if key_pressed else None, pressed_buttons)
