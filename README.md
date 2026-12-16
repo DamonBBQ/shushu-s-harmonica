@@ -1,22 +1,26 @@
 # shushu-s-harmonica
 
-三角洲行动 PC 口琴自动演奏器 · `v1.5.9`
+三角洲行动 PC 口琴自动演奏器 · `v1.6.0`
 
 ## 主窗口
 
-![主窗口，显示曲库检查更新、演奏控制和日志](docs/screenshot.png)
+![浅色主窗口，显示曲库、音符密度与演奏设置](docs/screenshot.png)
+
+默认跟随系统，右上角可切换浅色与[深色外观](docs/screenshot-dark.png)。
 
 ## 置顶迷你浮窗
 
 ![迷你浮窗，显示展开的选曲列表、播放控制和透明度滑块](docs/mini-window.png)
 
-截图采自 Windows 的「仅测试」模式。
+截图来自 macOS 上的 Qt 离屏「仅测试」窗口。
 
 ## 安装方法
 
 ### Windows 打包版
 
-解压整个程序目录，使 `HarmonicaPlayer.exe` 和 `scores/` 位于同一目录。右键 EXE，选择「以管理员身份运行」。 [Windows 打包步骤](docs/DEVELOPMENT.md#打包为-exe)
+可从 [Windows 构建记录](https://github.com/DamonBBQ/shushu-s-harmonica/actions/workflows/windows.yml)下载通过测试的构建产物。登录 GitHub，打开成功的运行记录，在页面底部下载 `HarmonicaPlayer-windows-x64`。解压后再打开其中带版本号的 ZIP。
+
+将程序解压到独立文件夹，使 `HarmonicaPlayer.exe` 和 `scores/` 位于同一目录。右键 EXE，选择「以管理员身份运行」。 [Windows 打包步骤](docs/DEVELOPMENT.md#打包为-exe)
 
 ### Windows 源码运行
 
@@ -42,6 +46,7 @@ python main.py
 
 ## 注意事项
 
+- 从 v1.5.9 或更早版本升级，建议先将个人导出文件移出旧安装目录。旧更新器可能整体替换该目录。
 - Windows 游戏内实奏前，确认启动日志显示「运行权限：管理员」，并验证急停热键 `Shift+F8`。
 - 初次使用请先开启「仅测试」确认曲谱进度，再打开游戏里的口琴界面开始实奏。
 - 点击「检查更新」可更新曲库和 Windows 打包版。 [曲库与更新说明](docs/LIBRARY.md#检查更新)
@@ -53,5 +58,6 @@ python main.py
 - [曲库管理](docs/LIBRARY.md) · 新增、删除、Git/本地来源筛选、在线更新和曲谱版本。
 - [曲谱与演奏规则](docs/SCORE_FORMAT.md) · TXT、MIDI、键位、移调和时序。
 - [开发与打包](docs/DEVELOPMENT.md) · 项目结构、Windows 打包和测试。
+- [界面审查](docs/UI.md) · 双模式截图、字号、间距与对比度实测。
 - [设计文档](docs/DESIGN.md) · 程序架构、输入保护和调度实现。
 - [修订日志](docs/CHANGELOG.md) · 历次更新。

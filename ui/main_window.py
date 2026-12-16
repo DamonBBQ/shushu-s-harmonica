@@ -260,10 +260,12 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle('三角洲行动 · 口琴自动演奏器')
-        self.resize(1100, 740)
+        screen = self.screen()
+        area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1120, 804)
+        self.resize(min(1100, area.width() - 20), min(740, area.height() - 64))
         self._colors = LIGHT
         self._song_rows = []
-        self.setMinimumSize(852, 630)
+        self.setMinimumSize(800, 540)
 
         self._bridge = _Bridge()
         self._bridge.hotkey.connect(self._on_hotkey)
@@ -293,6 +295,7 @@ class MainWindow(QMainWindow):
         self._score_loading = False
         self._score_request: tuple | None = None
         self._reading: set[tuple] = set()
+        self._queued_read: tuple | None = None
         self._score_cache = OrderedDict()
         self._source_hashes: dict[Path, tuple[tuple[int, int], str]] = {}
         self._midi_cache_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)) / 'midi-preprocess'
@@ -344,23 +347,54 @@ class MainWindow(QMainWindow):
         central.setObjectName('workspace')
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(20, 16, 20, 8)
-        root.setSpacing(16)
         root.addLayout(self._header())
         body = QHBoxLayout()
-        body.setSpacing(16)
         root.addLayout(body, 1)
-        body.addWidget(self._library_panel(), 2)
+        library = self._library_panel()
+        player = self._player_panel()
+        settings = self._settings_panel()
+        body.addWidget(library, 2)
         right = QVBoxLayout()
-        right.setSpacing(16)
         body.addLayout(right, 3)
-        right.addWidget(self._player_panel(), 6)
-        right.addWidget(self._settings_panel(), 5)
+        right.addWidget(player, 6)
+        right.addWidget(settings, 5)
+        self._panel_layouts = (library.layout(), player.layout(), settings.layout())
+        self._columns = body
+        self._right_column = right
+        self._compact = None
+        self._adapt_layout()
         self._build_status_bar()
 
         self._clock = QTimer(self)
         self._clock.setInterval(100)
         self._clock.timeout.connect(self._refresh_clock)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, '_panel_layouts'):
+            self._adapt_layout()
+
+    def _adapt_layout(self):
+        # Fit a scaled laptop desktop by reducing padding, never the type size.
+        compact = self.height() < 650 or self.width() < 900
+        if compact == self._compact:
+            return
+        self._compact = compact
+        root = self.centralWidget().layout()
+        margins = (12, 8, 12, 4) if compact else (20, 16, 20, 8)
+        root.setContentsMargins(*margins)
+        for layout in (root, self._columns, self._right_column):
+            layout.setSpacing(8 if compact else 16)
+        inset = 10 if compact else 16
+        for layout in self._panel_layouts:
+            layout.setContentsMargins(inset, inset, inset, inset)
+        library, player, _ = self._panel_layouts
+        library.setSpacing(8 if compact else 12)
+        player.setSpacing(4 if compact else 8)
+        self._key_hint.setVisible(not compact)
+        self._update_library_summary()
+        self._settings_grid.setVerticalSpacing(4 if compact else 8)
+        self._settings_grid.setContentsMargins(0, 6 if compact else 12, 0, 0)
 
     @staticmethod
     def _panel():
@@ -468,6 +502,18 @@ class MainWindow(QMainWindow):
         self.list_scores.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list_scores.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.list_scores.setTextElideMode(Qt.ElideRight)
+        empty = QVBoxLayout(self.list_scores.viewport())
+        self.lbl_empty = QLabel()
+        self.lbl_empty.setObjectName('hint')
+        self.lbl_empty.setAlignment(Qt.AlignCenter)
+        self.lbl_empty.setWordWrap(True)
+        self.lbl_empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+        empty.addStretch(1)
+        empty.addWidget(self.lbl_empty)
+        self.btn_clear_filters = QPushButton('清除筛选')
+        self.btn_clear_filters.clicked.connect(self._clear_filters)
+        empty.addWidget(self.btn_clear_filters, 0, Qt.AlignHCenter)
+        empty.addStretch(1)
         self.list_scores.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_scores.customContextMenuRequested.connect(self._show_library_menu)
         self.list_scores.currentItemChanged.connect(self._on_score_selected)
@@ -494,6 +540,7 @@ class MainWindow(QMainWindow):
         left.addWidget(self.lbl_update)
         footer = QHBoxLayout()
         footer.setSpacing(8)
+        self._summary_lines = ('', '')
         self.lbl_library_summary = QLabel()
         self.lbl_library_summary.setObjectName('librarySummary')
         self.lbl_library_summary.setWordWrap(True)
@@ -563,11 +610,15 @@ class MainWindow(QMainWindow):
             button.setMinimumWidth(44)
             button.setIconSize(QSize(20, 20))
             actions.addWidget(button, weight)
+        self.btn_play.setToolTip('播放 · Shift+F9 可播放或停止')
+        self.btn_pause.setToolTip('暂停或继续 · Shift+F10')
+        self.btn_stop.setToolTip('急停 · Shift+F8')
         player.addLayout(actions)
         hint = QLabel('Shift+F9 播放/停止    ·    Shift+F10 暂停/继续    ·    Shift+F8 急停')
         hint.setObjectName('subtitle')
         hint.setAlignment(Qt.AlignCenter)
         hint.setWordWrap(True)
+        self._key_hint = hint
         player.addWidget(hint)
         return panel
 
@@ -583,9 +634,8 @@ class MainWindow(QMainWindow):
         for page, label in ((settings, '演奏设置'), (midi, 'MIDI'), (safety, '前台与输入'), (logs, '运行日志')):
             self.settings_tabs.addTab(page, label)
         grid = QGridLayout(settings)
-        grid.setContentsMargins(0, 12, 0, 0)
+        self._settings_grid = grid
         grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(8)
         grid.setColumnStretch(2, 1)
         self.slider_speed = QSlider(Qt.Horizontal)
         self.slider_speed.setRange(50, 200)
@@ -727,6 +777,18 @@ class MainWindow(QMainWindow):
             self.edit_score_search.setFocus()
             self.edit_score_search.selectAll()
 
+    def _clear_filters(self):
+        with QSignalBlocker(self.combo_score_source), QSignalBlocker(self.edit_score_search):
+            self.combo_score_source.setCurrentIndex(0)
+            self.edit_score_search.clear()
+        if self._favorites_only:
+            self.library_tabs.setCurrentWidget(self.tab_all)
+        else:
+            self._refresh_scores()
+
+    def _update_library_summary(self):
+        self.lbl_library_summary.setText(('\n' if self._compact else ' · ').join(self._summary_lines))
+
     def _favorite_current(self):
         path = self._selected_path()
         if self.list_scores.isEnabled() and path:
@@ -762,12 +824,23 @@ class MainWindow(QMainWindow):
         self.lbl_update.show()
 
     def _refresh_clock(self):
-        if self._player is None or self._state != 'playing':
+        if self._player is None:
+            return
+        if self._state == 'countdown':
+            remaining = self._player.countdown_remaining
+            if remaining:
+                label = f'{remaining} 秒后开始'
+                if label != self.lbl_progress.text():
+                    self.lbl_progress.setText(label)
+                    self._update_mini()
+            return
+        if self._state != 'playing':
             return
         seconds = self._player.elapsed_seconds
         self.track_progress.set_elapsed(seconds)
         self.lbl_elapsed.setText(clock_text(seconds))
-        self._mini.set_clock(self.lbl_elapsed.text(), self.lbl_duration.text())
+        self._mini.set_clock(self.lbl_elapsed.text(), self.lbl_duration.text(),
+                             self.track_progress.value() / self.track_progress.maximum())
 
     def _build_mini_window(self):
         self._mini = MiniWindow()
@@ -886,10 +959,10 @@ class MainWindow(QMainWindow):
         git_count = sum(self._score_source(path) == 'git' for path in files)
         local_count = len(files) - git_count
         favorite_count = sum(_favorite_key(path) in self._favorites for path in files)
-        summary = (f'共 {len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}'
-                   if len(visible_files) == len(files)
-                   else f'显示 {len(visible_files)}/{len(files)} 首 · Git 内置 {git_count} · 本地 {local_count}')
-        self.lbl_library_summary.setText(f'{summary} · 喜欢 {favorite_count}')
+        count = (f'共 {len(files)} 首' if len(visible_files) == len(files)
+                 else f'显示 {len(visible_files)}/{len(files)} 首')
+        self._summary_lines = (f'{count} · Git 内置 {git_count}', f'本地 {local_count} · 喜欢 {favorite_count}')
+        self._update_library_summary()
         if self._favorites_only:
             self._empty_library_text = (
                 '还没有喜欢的歌曲，点击歌曲右侧的爱心即可收藏'
@@ -967,6 +1040,10 @@ class MainWindow(QMainWindow):
         if scroll_position is not None:
             self.list_scores.doItemsLayout()
             scroll_bar.setValue(scroll_position)
+        filtered = self._favorites_only or bool(query) or source_filter != 'all'
+        self.lbl_empty.setText('没有匹配的歌曲' if filtered else '拖入 MIDI 或简谱 TXT')
+        self.lbl_empty.setVisible(not visible_files)
+        self.btn_clear_filters.setVisible(not visible_files and filtered)
         self._song_rows = [row for row in range(self.list_scores.count())
                            if self._item_path(self.list_scores.item(row))]
         self._sync_mini_library(preserve_scroll=preserve_scroll)
@@ -1308,6 +1385,7 @@ class MainWindow(QMainWindow):
         path = self._selected_path()
         self._score_loading = False
         self._score_request = None
+        self._queued_read = None
         if path is None:
             self.lbl_info.set_full_text(self._empty_library_text)
             self.lbl_midi_hint.clear()
@@ -1344,8 +1422,7 @@ class MainWindow(QMainWindow):
             self._score_loading = True
             self._score_request = key
             if key not in self._reading:
-                self._reading.add(key)
-                threading.Thread(target=self._read_score, args=(key, options), daemon=True).start()
+                self._schedule_read(key, options)
             return
         self._score_cache.move_to_end(key)
         score, error = self._score_cache[key]
@@ -1389,6 +1466,14 @@ class MainWindow(QMainWindow):
             self.lbl_midi_hint.setText('')
         self.lbl_info.set_full_text(' · '.join(parts))
 
+    def _schedule_read(self, key, options):
+        # Rapid navigation only needs the latest selection after both slots fill.
+        if len(self._reading) >= 2:
+            self._queued_read = (key, options)
+            return
+        self._reading.add(key)
+        threading.Thread(target=self._read_score, args=(key, options), daemon=True).start()
+
     def _read_score(self, key, options):
         try:
             score, error = load_score(
@@ -1404,6 +1489,9 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         self._reading.discard(key)
+        if self._queued_read is not None:
+            queued, self._queued_read = self._queued_read, None
+            self._schedule_read(*queued)
         if key != self._score_request and not key[0].is_file():
             return
         self._score_cache[key] = (score, error)
@@ -1622,7 +1710,7 @@ class MainWindow(QMainWindow):
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.setObjectName('midiVoicesDialog')
         dialog.setWindowTitle(f'MIDI 声部 · {analysis.name}')
-        dialog.resize(900, 430)
+        dialog.resize(min(self.width(), 900), 430)
         layout = QVBoxLayout(dialog)
         layout.setSpacing(10)
         info = QLabel('')
@@ -1756,7 +1844,7 @@ class MainWindow(QMainWindow):
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.setObjectName('midiAdaptDialog')
         dialog.setWindowTitle(f'MIDI 适配/导出 · {analysis.name}')
-        dialog.resize(900, 560)
+        dialog.resize(min(self.width(), 900), min(self.height(), 560))
         layout = QVBoxLayout(dialog)
         layout.setSpacing(10)
 
@@ -2157,7 +2245,7 @@ class MainWindow(QMainWindow):
                 self._append_log('启动失败：播放器仍在退出中，请稍后再试')
                 return
 
-        self.lbl_progress.setText('准备演奏…')
+        self.lbl_progress.setText(f'{opts.countdown:.0f} 秒后开始' if opts.countdown else '准备演奏…')
         self._on_state('countdown')
         self._append_log('仅测试模式：只走时间轴' if dry else '已启用 Windows 输入后端（SendInput）')
         midi_file = score.midi_analysis is not None
@@ -2247,7 +2335,8 @@ class MainWindow(QMainWindow):
         path = self._selected_path()
         self.lbl_format.setVisible(path is not None)
         self.lbl_format.setText('MIDI' if path and is_midi_path(path) else 'TXT')
-        self._mini.set_clock(self.lbl_elapsed.text(), self.lbl_duration.text())
+        self._mini.set_clock(self.lbl_elapsed.text(), self.lbl_duration.text(),
+                             self.track_progress.value() / self.track_progress.maximum())
         progress = self.lbl_progress.text() if self._plan is not None else self.lbl_info.accessibleName()
         if self._pending_mini_score is not None:
             progress = '正在切换曲目…'
@@ -2268,8 +2357,8 @@ class MainWindow(QMainWindow):
         self.lbl_state.setStyleSheet(f'color: {self._colors.state(state)};')
         self.btn_pause.setText('继续' if state == 'paused' else '暂停')
         self.btn_pause.setIcon(symbol('play' if state == 'paused' else 'pause', self._colors.text))
-        if state == 'playing':
-            if previous == 'countdown':
+        if state in ('countdown', 'playing'):
+            if state == 'playing' and previous == 'countdown':
                 self.lbl_progress.setText('等待起音…')
             self._clock.start()
             self._refresh_clock()

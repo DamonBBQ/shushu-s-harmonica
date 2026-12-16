@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import mido
 
 from PySide6.QtCore import QPoint, QSettings, Qt
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QListWidget, QMessageBox, QPushButton, QSlider
 
@@ -120,6 +121,8 @@ class MiniWindowTest(unittest.TestCase):
             self.assertEqual(w._mini._colors, colors)
             self.assertEqual(w.track_progress.colors, colors)
             self.assertEqual(w._score_delegate.colors, colors)
+            self.assertEqual(w.edit_score_search.palette().color(QPalette.PlaceholderText),
+                             QColor(colors.secondary))
             self.assertEqual(w._settings.value('appearance/theme'), mode)
         self.assertEqual(self.open_window().combo_theme.currentData(), 'dark')
 
@@ -282,6 +285,89 @@ class MiniWindowTest(unittest.TestCase):
         QTest.keyClick(library, Qt.Key_Up)
         self.assertEqual(library.currentRow(), 2)
         self.wait_for(lambda: not w._reading)
+
+    def test_compact_layout_hides_shortcut_line_and_restores_it_on_resize(self):
+        w = self.window
+        for width, height, compact in [(1100, 740, False), (800, 540, True), (1100, 740, False)]:
+            w.resize(width, height)
+            self.app.processEvents()
+            self.assertEqual(w._compact, compact)
+            self.assertEqual(w._key_hint.isHidden(), compact)
+            self.assertEqual(w.list_scores.font().pixelSize(), 16)
+            self.assertTrue(w.btn_play.isVisible())
+            self.assertGreaterEqual(w.btn_play.height(), 40)
+            self.assertGreaterEqual(w.track_progress.height(), 44)
+            self.assertIn('Shift+F8', w.btn_stop.toolTip())
+            self.assertEqual(w.lbl_track.text(), '第一首')
+
+    def test_clear_empty_filters_restores_all_sources_and_tabs(self):
+        w = self.window
+        w.combo_score_source.setCurrentIndex(1)
+        w.edit_score_search.setText('没有这首歌')
+        w.library_tabs.setCurrentWidget(w.tab_favorites)
+        self.app.processEvents()
+        self.assertTrue(w.btn_clear_filters.isVisible())
+        w.btn_clear_filters.click()
+        self.app.processEvents()
+        self.assertFalse(w.btn_clear_filters.isVisible())
+        self.assertFalse(w.lbl_empty.isVisible())
+        self.assertFalse(w._favorites_only)
+        self.assertEqual(w.combo_score_source.currentData(), 'all')
+        self.assertEqual(w.edit_score_search.text(), '')
+        self.assertEqual(w.list_scores.count(), 3)
+        self.assertTrue(w.btn_play.isEnabled())
+
+    def test_fast_selection_limits_readers_and_replaces_obsolete_pending_request(self):
+        w = self.window
+        paths = [self.write_score(f'load-{index}.txt') for index in range(5)]
+        w._refresh_scores()
+        started = []
+        release = Event()
+        read = w._read_score
+
+        def slow_read(key, options):
+            started.append(key[0])
+            release.wait(2)
+            read(key, options)
+
+        with patch.object(w, '_read_score', side_effect=slow_read):
+            try:
+                for path in paths:
+                    w._refresh_scores(path)
+                self.wait_for(lambda: len(started) >= 2)
+                self.assertEqual(len(w._reading), 2)
+                self.assertEqual(w._queued_read[0][0], paths[-1])
+            finally:
+                release.set()
+            self.wait_for(lambda: not w._reading and w.btn_play.isEnabled())
+        self.assertCountEqual(started, [paths[0], paths[1], paths[-1]])
+        self.assertEqual(w.lbl_track.text(), paths[-1].stem)
+        self.assertIsNone(w._queued_read)
+
+    def test_countdown_and_time_progress_are_shared_with_mini(self):
+        w = self.window
+        w._player = Mock(active=True, countdown_remaining=3, elapsed_seconds=0)
+        try:
+            w._on_state('countdown')
+            for second in (3, 2, 1):
+                w._player.countdown_remaining = second
+                w._refresh_clock()
+                self.assertEqual(w.lbl_progress.text(), f'{second} 秒后开始')
+                self.assertEqual(w._mini._progress.accessibleName(), w.lbl_progress.text())
+                self.assertEqual(w._mini._timeline.value(), 0)
+            w._player.elapsed_seconds = 2
+            w._on_state('playing')
+            self.assertEqual(w.track_progress.value(), 2000)
+            self.assertEqual(w._mini._timeline.value(), 500)
+            w._on_state('paused')
+            w._player.elapsed_seconds = 3
+            w._refresh_clock()
+            self.assertEqual(w._mini._timeline.value(), 500)
+            w._on_state('finished')
+            self.assertEqual(w._mini._timeline.value(), 1000)
+        finally:
+            w._player = None
+            w._on_state('idle')
 
     def test_delete_in_search_field_does_not_delete_music(self):
         w = self.window

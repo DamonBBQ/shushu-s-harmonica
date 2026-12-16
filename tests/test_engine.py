@@ -130,6 +130,17 @@ class PlayerTest(unittest.TestCase):
                 self.assertEqual(self.states, [(0.0, 'idle', False)])
                 self.assertNotIn('begin', [action for _, action, _ in self.backend.events])
 
+    def test_countdown_uses_playback_clock_and_clears_on_stop(self):
+        self.create_player()
+        display = []
+        for moment in (0.1, 1.1, 2.1):
+            self.clock.call_at(moment, lambda: display.append(self.player.countdown_remaining))
+        self.clock.call_at(2.2, self.player.request_stop)
+        self.play([PlayNote(0, 1, 0)], countdown=3)
+        self.assertEqual(display, [3, 2, 1])
+        self.assertEqual(self.player.countdown_remaining, 0)
+        self.assertEqual(self.pressed_keys(), [])
+
     def test_elapsed_time_counts_rests_at_selected_speed_but_not_countdown(self):
         self.create_player()
         samples = []

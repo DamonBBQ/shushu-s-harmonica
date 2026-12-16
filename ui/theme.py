@@ -91,6 +91,8 @@ _STYLE = Template("""
     QLabel#state, QLabel#miniStatus { font-size: 14px; font-weight: 600; }
     QLabel#format { color: $accent; background: $selected; border-radius: 6px;
                     padding: 3px 7px; font-size: 13px; font-weight: 600; }
+    QProgressBar#miniTimeline { background: $line; border: 0; border-radius: 2px; }
+    QProgressBar#miniTimeline::chunk { background: $accent; border-radius: 2px; }
     QStatusBar::item { border: 0; }
     QStatusBar QLabel { padding: 2px 12px; }
     QPushButton, QComboBox, QSpinBox, QLineEdit {
@@ -99,6 +101,7 @@ _STYLE = Template("""
         selection-color: $on_accent; selection-background-color: $accent;
     }
     QLineEdit, QSpinBox { background: $panel; border: 1px solid $border; padding: 5px 10px; }
+    QLineEdit { placeholder-text-color: $secondary; }
     QSpinBox { padding-right: 22px; }
     QLineEdit:focus, QSpinBox:focus { border: 2px solid $accent; padding: 4px 9px; }
     QSpinBox:focus { padding-right: 21px; }

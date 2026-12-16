@@ -34,6 +34,8 @@
 
 打包过程写入源码目录中的 `build_exe.log`。失败后窗口会停在错误信息处，并显示失败阶段及日志路径。通过命令行自动打包时，可用 `build_exe.bat --no-pause` 跳过等待。
 
+脚本先在 `build/packaged/` 内生成新程序，验证构建内容并生成 ZIP 后，再合并上次打包目录中的本地曲谱。若目标目录已存在，先将其改名为 `dist/HarmonicaPlayer-backup-时间戳`。核对新程序和个人文件后，可自行清理旧备份。发布包只包含 EXE、运行库、版本标记和清单内曲谱。
+
 输出文件位于 `dist\HarmonicaPlayer\HarmonicaPlayer.exe`。分发时保留整个 `HarmonicaPlayer` 目录，曲谱和 `.git-scores.json` 都放在 EXE 旁的 `scores/` 中。实奏时以管理员身份运行 EXE。
 
 脚本从 `core/version.py` 读取版本，生成 `app-version.txt`，并输出应用内更新器要求的发布文件：
@@ -48,6 +50,10 @@ dist\HarmonicaPlayer-<版本>-windows-x64.zip.sha256
 ## 图片键位谱生成工具（历史资料）
 
 `tools/build_from_image_tabs.py` 与 [图片曲谱键位版](图片曲谱_键位版.md) 仅保留作早期转录资料参考。当前 Git 曲库不再包含该工具生成的 TXT；如需复现，请在仓库外副本运行，避免重新写入 `scores/` 或覆盖现有曲库。
+
+## Windows 自动验证
+
+[Windows x64 工作流](../.github/workflows/windows.yml)在主分支的程序、测试、曲库或打包配置变化时运行，也可以从 Actions 手动启动。Windows Server 2022 使用 Python 3.12 x64 执行 `build_exe.bat --no-pause`，校验 ZIP 和 SHA-256，并检查离屏 EXE 是否能保持运行 5 秒。成功的任务保留 7 天构建产物，工作流只读仓库，不自动创建标签或发布 Release。
 
 ## 测试与验证范围
 

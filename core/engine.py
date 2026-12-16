@@ -55,6 +55,7 @@ class Player:
         self._state = 'idle'
         self._t0 = 0.0
         self._duration = 0.0
+        self._countdown_end = 0.0
         # Publish an immutable snapshot at each transition. The UI can poll it
         # without waiting on the input worker or receiving ticks during rests.
         self._position: tuple[float | None, float] = (None, 0.0)
@@ -63,6 +64,13 @@ class Player:
     def active(self) -> bool:
         thread = self._thread
         return thread is not None and thread.is_alive()
+
+    @property
+    def countdown_remaining(self) -> int:
+        """Whole seconds still displayed before the playback session starts."""
+        if self._state != 'countdown':
+            return 0
+        return max(0, math.ceil(self._countdown_end - time.perf_counter()))
 
     @property
     def elapsed_seconds(self) -> float:
@@ -192,13 +200,13 @@ class Player:
             raise _Stopped
 
     def _countdown(self, seconds: float) -> None:
+        self._countdown_end = time.perf_counter() + seconds
         if seconds > 0:
             self._set_state('countdown')
             self._on_log(f'倒计时 {seconds:.0f} 秒，请切回游戏并打开口琴界面')
-        end = time.perf_counter() + seconds
         while True:
             self._check_stop()
-            remaining = end - time.perf_counter()
+            remaining = self._countdown_end - time.perf_counter()
             if remaining <= 0:
                 return
             time.sleep(min(remaining, 0.02))

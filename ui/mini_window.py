@@ -3,7 +3,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QCloseEvent, QGuiApplication, QHideEvent, QMouseEvent, QScreen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
+    QAbstractItemView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QProgressBar, QPushButton,
     QSlider, QVBoxLayout, QWidget,
 )
 
@@ -72,6 +72,14 @@ class MiniWindow(QWidget):
         self._time.setAttribute(Qt.WA_TransparentForMouseEvents)
         details.addWidget(self._time)
         layout.addLayout(details)
+        self._timeline = QProgressBar()
+        self._timeline.setObjectName('miniTimeline')
+        self._timeline.setAccessibleName('迷你浮窗播放进度')
+        self._timeline.setTextVisible(False)
+        self._timeline.setRange(0, 1000)
+        self._timeline.setFixedHeight(4)
+        self._timeline.setValue(0)
+        layout.addWidget(self._timeline)
 
         controls = QHBoxLayout()
         controls.setSpacing(8)
@@ -152,7 +160,8 @@ class MiniWindow(QWidget):
         self._previous.setEnabled(enabled)
         self._next.setEnabled(enabled)
 
-    def set_clock(self, elapsed: str, duration: str) -> None:
+    def set_clock(self, elapsed: str, duration: str, fraction: float) -> None:
+        self._timeline.setValue(round(fraction * self._timeline.maximum()))
         self._time.setText(f'{elapsed} / {duration}')
 
     @staticmethod
@@ -224,7 +233,7 @@ class MiniWindow(QWidget):
 
     def _set_picker_visible(self, visible: bool) -> None:
         self._choose.setChecked(visible)
-        self._choose.setText('收起曲库' if visible else '选曲')
+        self._choose.setText('收起' if visible else '选曲')
         self._choose.setToolTip('收起曲库' if visible else '展开曲库')
         self._library.setVisible(visible)
         self.adjustSize()
