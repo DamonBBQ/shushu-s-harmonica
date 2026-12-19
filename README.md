@@ -1,6 +1,6 @@
 # shushu-s-harmonica
 
-三角洲行动 PC 口琴自动演奏器 · `v1.6.0`
+三角洲行动 PC 口琴自动演奏器 · `v1.7.0`
 
 ## 主窗口
 
@@ -18,7 +18,7 @@
 
 ### Windows 打包版
 
-可从 [Windows 构建记录](https://github.com/DamonBBQ/shushu-s-harmonica/actions/workflows/windows.yml)下载通过测试的构建产物。登录 GitHub，打开成功的运行记录，在页面底部下载 `HarmonicaPlayer-windows-x64`。解压后再打开其中带版本号的 ZIP。
+[下载 v1.7.0 Windows x64 完整包](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v1.7.0/HarmonicaPlayer-1.7.0-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/DamonBBQ/shushu-s-harmonica/releases/tag/v1.7.0)。无需安装 Python。
 
 将程序解压到独立文件夹，使 `HarmonicaPlayer.exe` 和 `scores/` 位于同一目录。右键 EXE，选择「以管理员身份运行」。 [Windows 打包步骤](docs/DEVELOPMENT.md#打包为-exe)
 
@@ -49,7 +49,7 @@ python main.py
 - 从 v1.5.9 或更早版本升级，建议先将个人导出文件移出旧安装目录。旧更新器可能整体替换该目录。
 - Windows 游戏内实奏前，确认启动日志显示「运行权限：管理员」，并验证急停热键 `Shift+F8`。
 - 初次使用请先开启「仅测试」确认曲谱进度，再打开游戏里的口琴界面开始实奏。
-- 点击「检查更新」可更新曲库和 Windows 打包版。 [曲库与更新说明](docs/LIBRARY.md#检查更新)
+- 点击「检查更新」进入[更新中心](docs/LIBRARY.md#检查更新)，可单独同步曲库或安装 Windows 新版。启动检查默认关闭。
 - 游戏使用 ACE 反作弊，模拟输入可能触发账号处罚。请评估风险，本项目用于个人学习与音乐练习。
 
 ## 详细文档

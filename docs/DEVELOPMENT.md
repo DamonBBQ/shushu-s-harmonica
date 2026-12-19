@@ -15,6 +15,8 @@
 │   ├── engine.py            # 演奏线程、时序和状态机
 │   ├── input_backend.py     # Win32 输入、前台进程检测和测试后端
 │   ├── hotkeys.py           # 全局热键
+│   ├── update_service.py    # 分别汇总程序和曲库检测结果
+│   ├── update_http.py       # HTTPS 来源检查、限额、取消和退避重试
 │   ├── updater.py           # 联网曲库更新、校验和备份
 │   ├── app_updater.py       # Release 检查、整包下载与安全暂存
 │   └── version.py           # 应用统一版本号
@@ -45,7 +47,7 @@ dist\HarmonicaPlayer-<版本>-windows-x64.zip
 dist\HarmonicaPlayer-<版本>-windows-x64.zip.sha256
 ```
 
-运行 `python tools/publish_release.py --dry-run` 可在本地检查包名、版本标记和 SHA-256。正式发布时，脚本先上传 ZIP 和 `.sha256` 到对应版本的草稿，两份文件就绪后再发布。已发布的同名资产如需替换，请使用新版本号。应用内「检查更新」会优先安装可用的完整包。 [曲库更新说明](LIBRARY.md#检查更新)
+运行 `python tools/publish_release.py --dry-run` 可在本地检查包名、版本标记和 SHA-256。正式发布时，脚本先上传 ZIP 和 `.sha256` 到对应版本的草稿，两份文件就绪后再发布。已发布的同名资产如需替换，请使用新版本号。应用内可选择下载完整包，也可以只同步曲库。 [曲库更新说明](LIBRARY.md#检查更新)
 
 ## 图片键位谱生成工具（历史资料）
 
@@ -53,7 +55,13 @@ dist\HarmonicaPlayer-<版本>-windows-x64.zip.sha256
 
 ## Windows 自动验证
 
-[Windows x64 工作流](../.github/workflows/windows.yml)在主分支的程序、测试、曲库或打包配置变化时运行，也可以从 Actions 手动启动。Windows Server 2022 使用 Python 3.12 x64 执行 `build_exe.bat --no-pause`，校验 ZIP 和 SHA-256，并检查离屏 EXE 是否能保持运行 5 秒。成功的任务保留 7 天构建产物，工作流只读仓库，不自动创建标签或发布 Release。
+[Windows x64 工作流](../.github/workflows/windows.yml)在主分支的程序、测试、曲库或打包配置变化时运行，也可以从 Actions 手动启动。Windows Server 2022 使用 Python 3.12 x64 执行 `build_exe.bat --no-pause`，校验 ZIP 和 SHA-256，并检查离屏 EXE 是否能保持运行 5 秒。成功的任务保留 7 天构建产物。主分支推送和手动构建只有读取权限。
+
+### 发布 Windows 正式版
+
+1. 修改 `core/version.py`，补充 `docs/releases/v<版本>.md` 和修订日志，推送主分支。
+2. 检查 Windows 测试与打包结果。准备正式发布时，在已通过的提交上创建并推送对应的 `v主版本.次版本.修订号` 标签。
+3. 标签触发 Windows 验证。只有标签推送且构建成功后，独立发布任务才会获得仓库写入权限。它读取同次构建产物，校验标签、说明、包内版本与 SHA-256，上传 ZIP 和校验文件后发布草稿。失败时先检查 Actions 日志，已发布的同名文件不会被替换。
 
 ## 测试与验证范围
 

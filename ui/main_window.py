@@ -64,7 +64,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.app_updater import ApplicationRelease, ApplicationUpdater, PreparedUpdate
 from core.engine import PlaybackOptions, Player
 from core.hotkeys import (
     HOTKEY_EMERGENCY,
@@ -94,6 +93,7 @@ from core.updater import ScoreUpdater, UpdateError
 from core.version import __version__
 from ui.mini_window import DEFAULT_OPACITY, MAX_OPACITY, MIN_OPACITY, MiniWindow
 from ui.theme import LIGHT, palette, resolve_theme, stylesheet
+from ui.update_center import UpdateCenter
 from ui.widgets import CheckBox, ComboBox, ElidedLabel, Timeline, clock_text, symbol
 
 if getattr(sys, 'frozen', False):
@@ -137,12 +137,6 @@ class _Bridge(QObject):
     score_read = Signal(object, object, object)
     midi_preprocessed = Signal(object, object, object)
     midi_exported = Signal(object, object)
-    update_progress = Signal(int, int, str)
-    app_update_checked = Signal(object)
-    app_update_ready = Signal(object)
-    update_checked = Signal(object)
-    update_installed = Signal(object)
-    update_failed = Signal(str)
 
 
 class _ScoreList(QListWidget):
@@ -276,12 +270,6 @@ class MainWindow(QMainWindow):
         self._bridge.score_read.connect(self._on_score_read)
         self._bridge.midi_preprocessed.connect(self._on_midi_preprocessed)
         self._bridge.midi_exported.connect(self._on_midi_exported)
-        self._bridge.update_progress.connect(self._on_update_progress)
-        self._bridge.app_update_checked.connect(self._on_app_update_checked)
-        self._bridge.app_update_ready.connect(self._on_app_update_ready)
-        self._bridge.update_checked.connect(self._on_update_checked)
-        self._bridge.update_installed.connect(self._on_update_installed)
-        self._bridge.update_failed.connect(self._on_update_failed)
 
         self._player: Player | None = None
         self._pending_double_click: tuple | None = None
@@ -319,6 +307,14 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_mini_window()
+        self._updates = UpdateCenter(self, SCORES_DIR, self._settings)
+        self._updates.busy_changed.connect(self._set_updating)
+        self._updates.summary.connect(self._show_update)
+        self._updates.log.connect(self._append_log)
+        self._updates.available.connect(self._update_available)
+        self._updates.scores_installed.connect(self._scores_installed)
+        self._updates.restarting.connect(self._restart_for_update)
+        QTimer.singleShot(1500, self._startup_update)
         self.combo_theme.currentIndexChanged.connect(self._theme_changed)
         QApplication.styleHints().colorSchemeChanged.connect(self._system_theme_changed)
         self._apply_theme()
@@ -762,6 +758,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.setIcon(symbol('play' if self._state == 'paused' else 'pause', colors.text))
         self.btn_stop.setIcon(symbol('stop', colors.danger, colors.secondary))
         self._mini.apply_theme(colors)
+        self._updates._colors = colors
         self._refresh_fg_label()
 
     def _theme_changed(self):
@@ -1055,204 +1052,28 @@ class MainWindow(QMainWindow):
                 or (self._player and self._player.active)):
             return
         self._pending_double_click = None
-        self._updating = True
-        self._show_update('正在检查程序与曲库更新…')
-        self._append_log('正在检查在线更新…')
+        self._updates.show_center()
+
+    def _startup_update(self):
+        if not self._closing:
+            self._updates.startup_check()
+
+    def _set_updating(self, busy):
+        self._updating = busy
         self._update_controls()
-        threading.Thread(target=self._run_update_check, daemon=True).start()
 
-    def _run_update_check(self):
-        app_error = None
-        try:
-            if getattr(sys, 'frozen', False):
-                install_dir = Path(sys.executable).resolve().parent
-                current_version = ApplicationUpdater.installed_version(install_dir)
-                try:
-                    release = ApplicationUpdater().check_for_update(current_version)
-                except UpdateError as exc:
-                    app_error = str(exc)
-                    self._bridge.log.emit(f'程序更新检查失败（{app_error}），继续检查曲库')
-                else:
-                    if release is not None:
-                        self._bridge.app_update_checked.emit(release)
-                        return
-                    self._bridge.log.emit(f'当前版本 v{current_version}，继续检查曲库')
-            check = ScoreUpdater(SCORES_DIR).check_for_updates()
-        except Exception as exc:
-            message = (f'程序更新检查失败（{app_error}）\n曲库更新检查失败（{exc}）'
-                       if app_error is not None else str(exc))
-            self._bridge.update_failed.emit(message)
-        else:
-            self._bridge.update_checked.emit(check)
+    def _update_available(self, available):
+        self.btn_update.setText('有更新' if available else '检查更新')
 
-    def _on_app_update_checked(self, release: ApplicationRelease):
-        if self._closing:
-            return
-        answer = QMessageBox.question(
-            self,
-            '发现程序更新',
-            f'发现新版本 v{release.version}，是否下载完整更新包？\n\n'
-            '更新包含程序功能、运行依赖和内置曲谱。安装时会保留本地曲谱与个人设置，'
-            '并在程序退出后自动替换、重新启动。',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            self._updating = False
-            self._show_update(f'发现程序 v{release.version}，已取消')
-            self._append_log(f'已取消程序更新 v{release.version}')
-            self._update_controls()
-            return
-        self._show_update(f'正在下载程序 v{release.version}…')
-        self._append_log(f'开始下载完整程序更新包：{release.asset_name}')
-        threading.Thread(target=self._run_app_update_install, args=(release,), daemon=True).start()
-
-    def _run_app_update_install(self, release: ApplicationRelease):
-        def report(done: int, total: int, name: str):
-            self._bridge.update_progress.emit(done, total, name)
-
-        try:
-            prepared = ApplicationUpdater().prepare_update(
-                release,
-                Path(sys.executable).resolve().parent,
-                SCORES_DIR,
-                report,
-            )
-        except Exception as exc:
-            self._bridge.update_failed.emit(str(exc))
-        else:
-            self._bridge.app_update_ready.emit(prepared)
-
-    def _on_app_update_ready(self, prepared: PreparedUpdate):
-        if self._closing:
-            prepared.cleanup()
-            return
-        answer = QMessageBox.question(
-            self,
-            '安装程序更新',
-            '完整更新包已下载并通过 SHA-256 校验。是否立即安装？\n\n'
-            '程序将关闭并自动替换，随后重新启动。本地曲谱和个人设置会保留；'
-            '更新失败时会自动恢复原程序目录。',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            prepared.cleanup()
-            self._updating = False
-            self._show_update('更新包已下载，已取消安装')
-            self._append_log('已取消安装程序更新，临时文件已清理')
-            self._update_controls()
-            return
-        try:
-            prepared.launch()
-        except Exception as exc:
-            prepared.cleanup()
-            self._on_update_failed(f'启动程序更新失败：{exc}')
-            return
-        self._settings.sync()
-        self._updating = False
-        self._closing = True
-        self._show_update('更新包已就绪，正在退出并安装…')
-        self._append_log('正在退出程序，Windows 更新助手将替换文件并重新启动')
-        self._update_controls()
-        self.close()
-
-    def _on_update_checked(self, check):
-        if self._closing:
-            return
-        count = len(check.updates)
-        removed_count = len(check.removed)
-        conflict_count = len(check.local_conflicts)
-        if conflict_count:
-            self._append_log('保留本地同名曲谱：' + '、'.join(check.local_conflicts))
-        if not count and not removed_count:
-            self._updating = False
-            suffix = f'；保留 {conflict_count} 个本地同名曲目' if conflict_count else ''
-            self._show_update(f'已是最新曲库（共检查 {check.total} 个文件）{suffix}')
-            self._append_log('在线曲库检查完成：已是最新')
-            self._update_controls()
-            message = '当前曲库已是最新。'
-            if conflict_count:
-                message += f'\n另有 {conflict_count} 个本地同名曲谱不在 Git 清单中，已保留不覆盖。'
-            QMessageBox.information(self, '检查更新', message)
-            return
-
-        conflict_hint = ''
-        if conflict_count:
-            conflict_hint = f'\n\n另有 {conflict_count} 个本地同名曲谱不在 Git 清单中，将保留不覆盖。'
-        changes = f'{count} 个新增或更新'
-        if removed_count:
-            changes += f'、{removed_count} 个旧 Git 曲目移除'
-        answer = QMessageBox.question(
-            self,
-            '发现曲库更新',
-            f'发现曲库变化：{changes}，是否下载并安装？\n\n'
-            'Git 清单内的同名谱会被更新，远端已移除的 Git 旧曲目会先备份再删除；'
-            '本地曲目不会被覆盖。'
-            f'{conflict_hint}',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            self._updating = False
-            self._show_update(f'发现 {count + removed_count} 项变化，已取消')
-            self._append_log(f'已取消曲库更新（发现 {count + removed_count} 项变化）')
-            self._update_controls()
-            return
-
-        self._show_update(f'准备同步曲库：{count} 个下载、{removed_count} 个移除…')
-        self._append_log(f'开始更新曲库：{count} 个文件，{removed_count} 个旧 Git 曲目')
-        threading.Thread(
-            target=self._run_update_install,
-            args=(check.updates, check.removed),
-            daemon=True,
-        ).start()
-
-    def _run_update_install(self, updates, removed):
-        def report(done: int, total: int, name: str):
-            self._bridge.update_progress.emit(done, total, name)
-
-        try:
-            result = ScoreUpdater(SCORES_DIR).install_updates(
-                updates, report, removed=removed)
-        except Exception as exc:
-            self._bridge.update_failed.emit(str(exc))
-        else:
-            self._bridge.update_installed.emit(result)
-
-    def _on_update_progress(self, done: int, total: int, name: str):
-        if name.endswith('.zip'):
-            self._show_update(
-                f'正在下载并校验程序更新包：{done / 1048576:.1f}/{total / 1048576:.1f} MB')
-        else:
-            self._show_update(f'正在下载并校验 {done}/{total}：{self._short_filename(name)}')
-
-    def _on_update_installed(self, result):
-        if self._closing:
-            return
-        self._updating = False
+    def _scores_installed(self):
         self._score_cache.clear()
         self._source_hashes.clear()
-        count = len(result.installed)
-        removed_count = len(result.removed)
-        total = count + removed_count
-        self._show_update(f'曲库已更新（{total} 项变化）')
-        self._append_log(f'曲库更新完成：新增/更新 {count} 个，移除 {removed_count} 个')
-        if result.backup_dir is not None:
-            self._append_log(f'被替换或删除的原文件备份在：{result.backup_dir}')
-        self._refresh_scores()
-        self._update_controls()
-        QMessageBox.information(
-            self, '更新完成', f'曲库已更新，新增/更新 {count} 个，移除 {removed_count} 个。')
+        self._refresh_scores(preserve_scroll=True)
 
-    def _on_update_failed(self, message: str):
-        if self._closing:
-            return
+    def _restart_for_update(self):
+        self._closing = True
         self._updating = False
-        self._show_update('更新失败')
-        self._append_log(f'更新失败：{message}')
-        self._update_controls()
-        QMessageBox.warning(self, '更新失败', message)
+        self.close()
 
     @staticmethod
     def _item_path(item: QListWidgetItem | None) -> Path | None:
@@ -2430,6 +2251,10 @@ class MainWindow(QMainWindow):
             event.ignore()
             QTimer.singleShot(50, self.close)
             return
+        if self._updates.isVisible():
+            self._updates.reject()
+        if self._updates.background and self._updates.job:
+            self._updates.job.cancel.set()
         self._fg_timer.stop()
         self._clock.stop()
         self._save_mini_position()

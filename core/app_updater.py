@@ -12,26 +12,25 @@ import tempfile
 import zipfile
 from dataclasses import dataclass
 from http.client import IncompleteRead
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+from threading import Event
 from typing import Callable
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.request import Request
 
 from core.midi_preprocess import MIDI_SUFFIXES
-from core.updater import SCORE_MANIFEST_NAME, ScoreUpdater, UpdateError
+from core.update_http import (
+    API, UpdateError, checkpoint, read_url as _read_url, retry, safe_component, urlopen,
+)
+from core.updater import SCORE_MANIFEST_NAME, ScoreUpdater
 from core.version import __version__
 
-_REPOSITORY = 'DamonBBQ/shushu-s-harmonica'
-_RELEASE_URL = f'https://api.github.com/repos/{_REPOSITORY}/releases/latest'
-_TIMEOUT_SECONDS = 30
-_MAX_NETWORK_ATTEMPTS = 3
-_RETRYABLE_HTTP_STATUS = {408, 425, 429, 500, 502, 503, 504}
+_RELEASE_URL = f'{API}/releases/latest'
 _MAX_METADATA_BYTES = 1024 * 1024
 _MAX_PACKAGE_BYTES = 512 * 1024 * 1024
 _MAX_UNPACKED_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_ARCHIVE_ENTRIES = 30_000
-_VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)')
+_VERSION = re.compile(r'([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})')
 _SHA256 = re.compile(r'[0-9a-fA-F]{64}')
 _PACKAGE_ROOT = 'HarmonicaPlayer'
 
@@ -46,6 +45,7 @@ class ApplicationRelease:
     download_url: str
     size: int
     sha256: str
+    notes: str = ''
 
 
 @dataclass(frozen=True)
@@ -85,57 +85,24 @@ def parse_version(value: str) -> tuple[int, int, int]:
     return tuple(int(part) for part in match.groups())
 
 
-def _read_url(
-    url: str,
-    limit: int,
-    *,
-    accept: str | None = None,
-    allow_missing: bool = False,
-) -> bytes:
-    headers = {'User-Agent': 'HarmonicaPlayer-App-Updater'}
-    if accept:
-        headers['Accept'] = accept
-    for attempt in range(_MAX_NETWORK_ATTEMPTS):
-        try:
-            with urlopen(Request(url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
-                declared = response.headers.get('Content-Length')
-                expected = int(declared) if declared and declared.isdigit() else None
-                if expected is not None and expected > limit:
-                    raise UpdateError('更新数据超过允许大小，已取消更新')
-                data = response.read(limit + 1)
-                if expected is not None and len(data) < expected:
-                    raise IncompleteRead(data, expected - len(data))
-        except HTTPError as exc:
-            exc.close()
-            if exc.code == 404 and allow_missing:
-                raise
-            if exc.code in (403, 429):
-                raise UpdateError('GitHub 更新接口暂时拒绝访问（可能请求过于频繁），请稍后重试') from exc
-            if exc.code in _RETRYABLE_HTTP_STATUS and attempt + 1 < _MAX_NETWORK_ATTEMPTS:
-                continue
-            raise UpdateError(f'更新服务器返回 HTTP {exc.code}') from exc
-        except (URLError, TimeoutError, OSError, IncompleteRead) as exc:
-            if attempt + 1 < _MAX_NETWORK_ATTEMPTS:
-                continue
-            raise UpdateError(f'无法连接 GitHub 更新服务器：{getattr(exc, "reason", exc)}') from exc
-        if len(data) > limit:
-            raise UpdateError('更新数据超过允许大小，已取消更新')
-        return data
-    raise UpdateError('无法连接 GitHub 更新服务器')
-
-
 def _safe_download_url(url: str) -> bool:
-    parsed = urlsplit(url)
-    if parsed.scheme != 'https' or parsed.username or parsed.password:
-        return False
-    if parsed.hostname == 'api.github.com':
-        return re.fullmatch(
-            rf'/repos/{re.escape(_REPOSITORY)}/releases/assets/\d+', parsed.path) is not None
-    return parsed.hostname == 'github.com' and parsed.path.startswith(
-        f'/{_REPOSITORY}/releases/download/')
+    return re.fullmatch(re.escape(API) + r'/releases/assets/[0-9]+', url) is not None
+
+
+def _asset(assets, name):
+    found = [a for a in assets if isinstance(a, dict) and a.get('name') == name]
+    if len(found) > 1:
+        raise UpdateError(f'发布文件重名 {name}，已取消更新')
+    if found and found[0].get('state', 'uploaded') != 'uploaded':
+        raise UpdateError(f'发布文件尚未上传完成，请稍后重试（{name}）')
+    return found[0] if found else None
 
 
 class ApplicationUpdater:
+    def __init__(self, *, cancel: Event | None = None, phase: Callable[[str], None] | None = None):
+        self.cancel = cancel
+        self.phase = phase or (lambda message: None)
+
     @staticmethod
     def installed_version(install_dir: str | Path | None = None) -> str:
         """读取安装目录的版本标记；缺失或无效时回退到编译版本。"""
@@ -160,7 +127,7 @@ class ApplicationUpdater:
                 _RELEASE_URL,
                 _MAX_METADATA_BYTES,
                 accept='application/vnd.github+json',
-                allow_missing=True,
+                allow_missing=True, resource='程序版本', cancel=self.cancel,
             )
         except HTTPError as exc:
             if exc.code == 404:
@@ -190,10 +157,9 @@ class ApplicationUpdater:
             raise UpdateError('GitHub 发布版本缺少文件清单')
         version = '.'.join(str(part) for part in remote_version)
         asset_name = f'HarmonicaPlayer-{version}-windows-x64.zip'
-        package = next((asset for asset in assets
-                        if isinstance(asset, dict) and asset.get('name') == asset_name), None)
+        package = _asset(assets, asset_name)
         if package is None:
-            return None
+            raise UpdateError(f'已发布 v{version}，但 Windows 更新包尚未就绪')
 
         download_url = package.get('url')
         size = package.get('size')
@@ -202,18 +168,24 @@ class ApplicationUpdater:
         if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= _MAX_PACKAGE_BYTES:
             raise UpdateError('程序更新包大小无效，已取消更新')
 
-        checksum_asset = next((asset for asset in assets
-                               if isinstance(asset, dict) and asset.get('name') == f'{asset_name}.sha256'), None)
+        checksum_asset = _asset(assets, f'{asset_name}.sha256')
         checksum_url = checksum_asset.get('url') if checksum_asset else None
         if not isinstance(checksum_url, str) or not _safe_download_url(checksum_url):
             raise UpdateError('程序更新包缺少有效的 SHA-256 校验文件')
         try:
             checksum_data = _read_url(
-                checksum_url, 4096, accept='application/octet-stream').decode('ascii', errors='strict').split()
+                checksum_url, 4096, accept='application/octet-stream', resource='程序校验文件',
+                cancel=self.cancel).decode('ascii', errors='strict').split()
         except UnicodeDecodeError as exc:
             raise UpdateError('程序更新包的 SHA-256 校验文件无法解析') from exc
         if not checksum_data or _SHA256.fullmatch(checksum_data[0]) is None:
             raise UpdateError('程序更新包的 SHA-256 校验值无效')
+        if len(checksum_data) > 2 or (len(checksum_data) == 2 and checksum_data[1].lstrip('*') != asset_name):
+            raise UpdateError('校验文件与 Windows 更新包名称不一致')
+        digest = package.get('digest')
+        if digest is not None and digest != f'sha256:{checksum_data[0].lower()}':
+            raise UpdateError('发布文件与 SHA-256 校验文件不一致，请稍后重试')
+        body = release.get('body')
         return ApplicationRelease(
             version=version,
             tag=tag,
@@ -221,6 +193,7 @@ class ApplicationUpdater:
             download_url=download_url,
             size=size,
             sha256=checksum_data[0].lower(),
+            notes=body.strip()[:4000] if isinstance(body, str) else '',
         )
 
     def download(
@@ -231,69 +204,66 @@ class ApplicationUpdater:
     ) -> Path:
         if not _safe_download_url(release.download_url):
             raise UpdateError('程序更新包下载地址不安全，已取消下载')
-        headers = {
-            'User-Agent': 'HarmonicaPlayer-App-Updater',
-            'Accept': 'application/octet-stream',
-        }
+        if not 0 < release.size <= _MAX_PACKAGE_BYTES:
+            raise UpdateError('更新包大小无效')
+        checkpoint(self.cancel)
+        temporary = None
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise UpdateError(f'无法创建更新包目录：{exc}') from exc
-        temporary = destination.with_name(f'.{destination.name}.part')
-        last_error: UpdateError | None = None
-        try:
-            for attempt in range(_MAX_NETWORK_ATTEMPTS):
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False, suffix='.part') as output:
+                temporary = Path(output.name)
                 digest = hashlib.sha256()
-                downloaded = 0
-                try:
-                    with urlopen(Request(release.download_url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
-                        content_length = response.headers.get('Content-Length')
-                        if (content_length and content_length.isdigit()
-                                and int(content_length) != release.size):
+
+                def transfer():
+                    nonlocal digest
+                    offset = output.tell()
+                    headers = {'User-Agent': 'HarmonicaPlayer-Updater', 'Accept': 'application/octet-stream'}
+                    if offset:
+                        headers['Range'] = f'bytes={offset}-'
+                        self.phase('连接中断，正在重新请求更新包…')
+                    request = Request(release.download_url, headers=headers)
+                    with urlopen(request, timeout=20) as response:
+                        status = getattr(response, 'status', 200)
+                        if status == 206:
+                            expected = f'bytes {offset}-{release.size - 1}/{release.size}'
+                            if response.headers.get('Content-Range') != expected:
+                                raise UpdateError('续传范围不一致，已停止下载')
+                        elif status == 200:
+                            # The server may ignore Range. Never append a full response.
+                            output.seek(0)
+                            output.truncate()
+                            digest = hashlib.sha256()
+                        else:
+                            raise UpdateError(f'下载程序包失败（HTTP {status}）')
+                        declared = response.headers.get('Content-Length')
+                        if declared and declared.isdigit() and int(declared) != release.size - output.tell():
                             raise UpdateError('程序更新包大小与发布清单不一致')
-                        with temporary.open('wb') as output:
-                            while True:
-                                chunk = response.read(1024 * 1024)
-                                if not chunk:
-                                    break
-                                downloaded += len(chunk)
-                                if downloaded > release.size or downloaded > _MAX_PACKAGE_BYTES:
-                                    raise UpdateError('程序更新包超过允许大小，已取消下载')
+                        while output.tell() < release.size:
+                            checkpoint(self.cancel)
+                            chunk = response.read(min(256 * 1024, release.size - output.tell()))
+                            if not chunk:
+                                raise IncompleteRead(b'', release.size - output.tell())
+                            try:
                                 output.write(chunk)
-                                digest.update(chunk)
-                                if progress:
-                                    progress(downloaded, release.size, release.asset_name)
-                    if downloaded != release.size:
-                        raise UpdateError(
-                            f'程序更新包下载不完整（{downloaded}/{release.size} 字节）')
-                    if digest.hexdigest() != release.sha256:
-                        raise UpdateError('程序更新包 SHA-256 校验失败，已取消更新')
-                except HTTPError as exc:
-                    exc.close()
-                    last_error = UpdateError(f'下载程序更新包失败：HTTP {exc.code}')
-                    if exc.code not in _RETRYABLE_HTTP_STATUS or attempt + 1 == _MAX_NETWORK_ATTEMPTS:
-                        raise last_error from exc
-                except UpdateError as exc:
-                    last_error = exc
-                    if attempt + 1 == _MAX_NETWORK_ATTEMPTS:
-                        raise
-                except (URLError, TimeoutError, OSError, IncompleteRead) as exc:
-                    last_error = UpdateError(f'下载程序更新包失败：{getattr(exc, "reason", exc)}')
-                    if attempt + 1 == _MAX_NETWORK_ATTEMPTS:
-                        raise last_error from exc
-                else:
-                    try:
-                        os.replace(temporary, destination)
-                    except OSError as exc:
-                        raise UpdateError(f'保存程序更新包失败：{exc}') from exc
-                    return destination
-                temporary.unlink(missing_ok=True)
+                            except OSError as exc:
+                                raise UpdateError(f'写入临时文件失败：{exc}') from exc
+                            digest.update(chunk)
+                            if progress:
+                                progress(output.tell(), release.size, release.asset_name)
+                        if response.read(1):
+                            raise UpdateError('程序更新包超过发布清单大小')
+
+                retry(transfer, '程序更新包', self.cancel)
+            checkpoint(self.cancel)
+            if digest.hexdigest() != release.sha256:
+                raise UpdateError('程序更新包 SHA-256 校验失败，已取消更新')
+            os.replace(temporary, destination)
+            return destination
+        except OSError as exc:
+            raise UpdateError(f'保存程序更新包失败：{exc}') from exc
         finally:
-            try:
+            if temporary is not None:
                 temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise last_error or UpdateError('下载程序更新包失败')
 
     def prepare_update(
         self,
@@ -311,19 +281,44 @@ class ApplicationUpdater:
             raise UpdateError(f'无法创建更新目录，请检查程序安装位置是否可写：{exc}') from exc
 
         try:
+            original_names = ScoreUpdater(scores_dir).managed_score_names()
+            # Recheck ownership and managed files after the user confirms restart.
+            previous_scores = {}
+            for name in sorted(original_names | {SCORE_MANIFEST_NAME}):
+                checkpoint(self.cancel)
+                source = scores_dir / name
+                if source.is_symlink():
+                    raise UpdateError(f'曲库包含链接文件 {name}，请先检查')
+                if not source.exists():
+                    previous_scores[name] = None
+                    continue
+                digest = hashlib.sha256()
+                with source.open('rb') as stream:
+                    for chunk in iter(lambda: stream.read(256 * 1024), b''):
+                        checkpoint(self.cancel)
+                        digest.update(chunk)
+                previous_scores[name] = digest.hexdigest()
             archive = staging_dir / 'update.zip'
             self.download(release, archive, progress)
             extracted = staging_dir / 'payload'
-            self._extract_package(archive, extracted)
+            checkpoint(self.cancel)
+            self.phase('校验通过，正在解压 Windows 更新包…')
+            self._extract_package(archive, extracted, self.cancel)
+            self.phase('正在核对版本、运行库与本地曲谱…')
             app_dir = extracted / _PACKAGE_ROOT
             self._validate_package(app_dir, release.version)
-            old_scores, new_scores = self.merge_local_scores(scores_dir, app_dir / 'scores')
+            checkpoint(self.cancel)
+            old_scores, new_scores = self.merge_local_scores(
+                scores_dir, app_dir / 'scores', copy_local=False)
+            checkpoint(self.cancel)
 
             # Only move application-owned entries, even if the user extracted the
             # application directly into a folder containing unrelated documents.
             app_files = ['HarmonicaPlayer.exe', '_internal', 'app-version.txt',
                          f'scores/{SCORE_MANIFEST_NAME}']
 
+            if original_names != old_scores:
+                raise UpdateError('更新期间本地曲库清单已变化，请重新检查更新')
             backup_dir = staging_dir.with_name(f'{staging_dir.name}-backup')
             log_path = install_dir.parent / '.HarmonicaPlayer-update.log'
             config_path = staging_dir / 'update-config.json'
@@ -334,18 +329,20 @@ class ApplicationUpdater:
                 'backup_dir': str(backup_dir),
                 'staging_dir': str(staging_dir),
                 'log_path': str(log_path),
+                'score_snapshot': previous_scores,
                 'previous_paths': app_files + [f'scores/{name}' for name in sorted(old_scores)],
                 'incoming_paths': app_files + [f'scores/{name}' for name in sorted(new_scores)],
             }), encoding='utf-8')
             script_path = staging_dir / 'apply-update.ps1'
             script_path.write_text(_APPLY_SCRIPT, encoding='utf-8-sig')
+            checkpoint(self.cancel)
             return PreparedUpdate(staging_dir, install_dir, script_path, config_path)
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
     @staticmethod
-    def _extract_package(archive: Path, destination: Path) -> None:
+    def _extract_package(archive: Path, destination: Path, cancel: Event | None = None) -> None:
         try:
             with zipfile.ZipFile(archive) as package:
                 entries = package.infolist()
@@ -354,12 +351,13 @@ class ApplicationUpdater:
                 total_size = 0
                 seen: set[str] = set()
                 for entry in entries:
+                    checkpoint(cancel)
                     name = entry.filename
                     if '\\' in name or '\0' in name:
                         raise UpdateError('程序更新包包含不安全的路径')
                     clean_name = name[:-1] if name.endswith('/') else name
                     parts = clean_name.split('/')
-                    if (not parts or any(part in ('', '.', '..') or ':' in part for part in parts)
+                    if (not parts or any(not safe_component(part) for part in parts)
                             or parts[0] != _PACKAGE_ROOT):
                         raise UpdateError('程序更新包包含不安全的路径')
                     normalized = '/'.join(parts).casefold()
@@ -379,6 +377,8 @@ class ApplicationUpdater:
                     with package.open(entry) as source, target.open('wb') as output:
                         shutil.copyfileobj(source, output)
                 destination.mkdir(parents=True, exist_ok=True)
+        except UpdateError:
+            raise
         except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as exc:
             raise UpdateError(f'程序更新包损坏或使用了不支持的压缩格式：{exc}') from exc
         except OSError as exc:
@@ -399,9 +399,12 @@ class ApplicationUpdater:
         if not scores.is_dir():
             raise UpdateError('程序更新包缺少内置曲库')
         ScoreUpdater(scores).bundled_score_names()
+        if not executable.stat().st_size or not any(p.is_file() for p in (app_dir / '_internal').rglob('*')):
+            raise UpdateError('程序更新包的 EXE 或运行依赖为空')
 
     @staticmethod
-    def merge_local_scores(scores_dir: Path, packaged_scores: Path) -> tuple[set[str], set[str]]:
+    def merge_local_scores(scores_dir: Path, packaged_scores: Path, *,
+                           copy_local: bool = True) -> tuple[set[str], set[str]]:
         """保留本地曲谱，返回仅允许替换的旧版、新版内置曲目。"""
         managed = ScoreUpdater(scores_dir).managed_score_names()
         packaged_managed = ScoreUpdater(packaged_scores).managed_score_names()
@@ -415,17 +418,18 @@ class ApplicationUpdater:
                 if (source.name.casefold() == SCORE_MANIFEST_NAME
                         or source.name.casefold() in managed_casefold):
                     continue
-                if source.name == '.update-backups' and source.is_dir():
+                if copy_local and source.name == '.update-backups' and source.is_dir():
                     shutil.copytree(source, packaged_scores / source.name, dirs_exist_ok=True)
                     continue
                 if source.suffix.lower() not in (*MIDI_SUFFIXES, '.txt') or not source.is_file():
                     continue
                 packaged_name = packaged_by_casefold.get(source.name.casefold())
                 if packaged_name is not None:
-                    if source.name != packaged_name:
+                    if not copy_local or source.name != packaged_name:
                         (packaged_scores / packaged_name).unlink(missing_ok=True)
                     local_conflicts.add(packaged_name)
-                shutil.copy2(source, packaged_scores / source.name)
+                if copy_local:
+                    shutil.copy2(source, packaged_scores / source.name)
             if local_conflicts:
                 (packaged_scores / SCORE_MANIFEST_NAME).write_text(
                     ScoreUpdater._serialize_manifest(packaged_managed - local_conflicts),
@@ -458,6 +462,14 @@ try {
     $process = Get-Process -Id ([int]$config.process_id) -ErrorAction SilentlyContinue
     if ($process) { Wait-Process -Id ([int]$config.process_id) -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $config.backup_dir) { throw '更新备份目录已存在，已取消替换' }
+    foreach ($entry in $config.score_snapshot.PSObject.Properties) {
+        $path = Join-Path $config.install_dir ('scores/' + $entry.Name)
+        $hash = $null
+        if (Test-Path -LiteralPath $path) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+        }
+        if ($hash -ne $entry.Value) { throw ('曲谱在准备更新后已改变，取消替换 ' + $entry.Name) }
+    }
     [IO.Directory]::CreateDirectory((Join-Path $config.backup_dir 'scores')) | Out-Null
     [IO.Directory]::CreateDirectory((Join-Path $config.install_dir 'scores')) | Out-Null
     foreach ($name in $config.previous_paths) {
@@ -471,9 +483,8 @@ try {
         $installed += $name
     }
     $executable = Join-Path $config.install_dir 'HarmonicaPlayer.exe'
-    Start-Process -FilePath $executable -WorkingDirectory $config.install_dir
-    Remove-Item -LiteralPath $config.backup_dir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $config.staging_dir -Recurse -Force -ErrorAction SilentlyContinue
+    $started = Start-Process -FilePath $executable -WorkingDirectory $config.install_dir -PassThru
+    if ($started -and $started.WaitForExit(3000)) { throw '新版程序启动后提前退出' }
 } catch {
     Write-UpdateError $_
     foreach ($name in $installed) {
@@ -486,4 +497,13 @@ try {
     }
     exit 1
 }
+# The new application is running. Cleanup must never trigger another replacement.
+try {
+    $archive = Join-Path $config.install_dir 'scores/.update-backups'
+    [IO.Directory]::CreateDirectory($archive) | Out-Null
+    $folder = Join-Path $archive ('app-' + [Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::Move((Join-Path $config.backup_dir 'scores'), $folder)
+    Remove-Item -LiteralPath $config.backup_dir -Recurse -Force
+} catch { Write-UpdateError $_ }
+Remove-Item -LiteralPath $config.staging_dir -Recurse -Force -ErrorAction SilentlyContinue
 '''

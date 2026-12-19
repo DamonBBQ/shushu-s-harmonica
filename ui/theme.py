@@ -75,7 +75,7 @@ def stylesheet(colors: Colors) -> str:
 
 _STYLE = Template("""
     QWidget { color: $text; font-size: 16px; }
-    QMainWindow, QWidget#workspace, QStatusBar { background: $canvas; }
+    QMainWindow, QWidget#workspace, QDialog#updateCenter, QStatusBar { background: $canvas; }
     QDialog, QMessageBox, QFrame#panel { background: $panel; }
     QFrame#panel { border-radius: 16px; }
     QWidget#miniWindow { background: $panel; border: 1px solid $border; }

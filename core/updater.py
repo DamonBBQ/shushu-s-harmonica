@@ -6,34 +6,22 @@ import os
 import re
 import shutil
 import tempfile
-import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from http.client import IncompleteRead
 from pathlib import Path
+from threading import Event
 from typing import Callable
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
 
 from core.score import SCORE_SUFFIXES, load_score
+from core.update_http import API, RAW, UpdateError, checkpoint, read_url as _read_url, safe_component
 
-_REPOSITORY = 'DamonBBQ/shushu-s-harmonica'
 _BRANCH = 'main'
-_API_URL = f'https://api.github.com/repos/{_REPOSITORY}/contents/scores?ref={_BRANCH}'
-_RAW_ROOT = f'https://raw.githubusercontent.com/{_REPOSITORY}/{_BRANCH}/scores'
 SCORE_MANIFEST_NAME = '.git-scores.json'
-_TIMEOUT_SECONDS = 20
-_MAX_NETWORK_ATTEMPTS = 3
-_RETRYABLE_HTTP_STATUS = {408, 425, 429, 500, 502, 503, 504}
 _MAX_MANIFEST_BYTES = 1024 * 1024
 _MAX_SCORE_BYTES = 8 * 1024 * 1024
 _MAX_TOTAL_BYTES = 64 * 1024 * 1024
 _GIT_SHA = re.compile(r'[0-9a-fA-F]{40}')
-
-
-class UpdateError(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -41,6 +29,7 @@ class RemoteScore:
     name: str
     blob_sha: str
     size: int
+    revision: str = _BRANCH
 
 
 @dataclass(frozen=True)
@@ -49,6 +38,16 @@ class UpdateCheck:
     total: int
     local_conflicts: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
+    added: tuple[str, ...] = ()
+    snapshot: tuple = field(default=(), compare=False, repr=False)
+
+    @property
+    def changed(self):
+        return bool(self.updates or self.removed)
+
+    @property
+    def download_size(self):
+        return sum(item.size for item in self.updates)
 
 
 @dataclass(frozen=True)
@@ -69,94 +68,114 @@ def git_blob_sha(data: bytes) -> str:
 
 def _valid_score_name(name: object) -> bool:
     return (isinstance(name, str) and Path(name).suffix.lower() in SCORE_SUFFIXES
-            and not any(char in name for char in ('/', '\\', ':', '\0'))
-            and Path(name).name == name)
+            and safe_component(name) and Path(name).name == name)
 
 
-def _read_url(
-    url: str,
-    limit: int,
-    *,
-    accept: str | None = None,
-    resource: str = '更新数据',
-) -> bytes:
-    headers = {'User-Agent': 'HarmonicaPlayer-Score-Updater'}
-    if accept:
-        headers['Accept'] = accept
-    for attempt in range(_MAX_NETWORK_ATTEMPTS):
-        try:
-            with urlopen(Request(url, headers=headers), timeout=_TIMEOUT_SECONDS) as response:
-                content_length = response.headers.get('Content-Length')
-                expected_length = (int(content_length)
-                                   if content_length and content_length.isdigit() else None)
-                if expected_length is not None and expected_length > limit:
-                    raise UpdateError('更新文件超过允许大小，已取消下载')
-                data = response.read(limit + 1)
-                if expected_length is not None and len(data) != expected_length:
-                    raise IncompleteRead(data, max(0, expected_length - len(data)))
-        except HTTPError as exc:
-            exc.close()
-            if exc.code in (403, 429):
-                raise UpdateError('GitHub 更新接口暂时拒绝访问（可能请求过于频繁），请稍后重试') from exc
-            if exc.code in _RETRYABLE_HTTP_STATUS and attempt + 1 < _MAX_NETWORK_ATTEMPTS:
-                time.sleep(2 ** attempt)
-                continue
-            raise UpdateError(f'更新服务器返回 HTTP {exc.code}（{resource}）') from exc
-        except (URLError, TimeoutError, OSError, IncompleteRead) as exc:
-            if attempt + 1 < _MAX_NETWORK_ATTEMPTS:
-                time.sleep(2 ** attempt)
-                continue
-            reason = getattr(exc, 'reason', exc)
-            raise UpdateError(f'无法连接 GitHub 更新服务器（{resource}）：{reason}') from exc
-        if len(data) > limit:
-            raise UpdateError('更新文件超过允许大小，已取消下载')
-        return data
-    raise UpdateError(f'无法连接 GitHub 更新服务器（{resource}）')
-
-
-def _fetch_remote_scores() -> tuple[RemoteScore, ...]:
-    raw = _read_url(
-        _API_URL,
-        _MAX_MANIFEST_BYTES,
-        accept='application/vnd.github+json',
-        resource='曲库清单',
-    )
+def _parse_manifest(raw: str) -> set[str]:
     try:
-        entries = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UpdateError('GitHub 返回的更新清单无法解析') from exc
-    if not isinstance(entries, list):
-        raise UpdateError('GitHub 返回的更新清单格式不正确')
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise UpdateError('Git 曲目清单格式损坏，已取消更新') from exc
+    if (not isinstance(data, dict) or type(data.get('version')) is not int or data.get('version') != 1
+            or not isinstance(data.get('scores'), list)):
+        raise UpdateError('Git 曲目清单格式不正确，已取消更新')
 
-    scores: list[RemoteScore] = []
+    managed: set[str] = set()
     seen: set[str] = set()
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get('type') != 'file':
-            continue
-        name = entry.get('name')
-        if not isinstance(name, str) or Path(name).suffix.lower() not in SCORE_SUFFIXES:
-            continue
+    for name in data['scores']:
         if not _valid_score_name(name):
-            raise UpdateError('更新清单包含不安全的文件名，已取消更新')
+            raise UpdateError('Git 曲目清单包含无效文件名，已取消更新')
+        if name.casefold() in seen:
+            raise UpdateError(f'Git 曲目清单包含重复曲目 {name}，已取消更新')
+        seen.add(name.casefold())
+        managed.add(name)
+    return managed
+
+
+def _fetch_remote_scores(cancel: Event | None = None) -> tuple[RemoteScore, ...]:
+    # Both the directory and every download must refer to the same immutable commit.
+    def metadata(path):
+        raw = _read_url(f'{API}/git/{path}', 8 * 1024 * 1024, cancel=cancel,
+                        accept='application/vnd.github+json', resource='曲库清单')
+        try:
+            data = json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeError) as exc:
+            raise UpdateError('GitHub 曲库清单无法解析') from exc
+        if not isinstance(data, dict):
+            raise UpdateError('GitHub 曲库清单格式不正确')
+        return data
+
+    ref = metadata(f'ref/heads/{_BRANCH}').get('object')
+    if (not isinstance(ref, dict) or ref.get('type') != 'commit'
+            or not isinstance(ref.get('sha'), str) or not _GIT_SHA.fullmatch(ref['sha'])):
+        raise UpdateError('无法确定曲库版本，请重新检查')
+    revision = ref['sha']
+    tree = metadata(f'trees/{revision}?recursive=1')
+    if tree.get('truncated') is not False or not isinstance(tree.get('tree'), list):
+        raise UpdateError('远端曲库清单不完整，已停止同步')
+    scores = []
+    seen = set()
+    manifest = None
+    for entry in tree['tree']:
+        path = entry.get('path') if isinstance(entry, dict) else None
+        if not isinstance(path, str):
+            raise UpdateError('GitHub 曲库清单格式不正确')
+        if not path.startswith('scores/') or path.count('/') != 1:
+            continue
+        name = path.split('/')[1]
+        if name != SCORE_MANIFEST_NAME and Path(name).suffix.lower() not in SCORE_SUFFIXES:
+            continue
+        if (entry.get('type') != 'blob' or entry.get('mode') not in ('100644', '100755')
+                or (name != SCORE_MANIFEST_NAME and not _valid_score_name(name))):
+            raise UpdateError(f'曲库包含不支持的文件或路径 {name}')
         if name.casefold() in seen:
             raise UpdateError(f'更新清单包含重复曲目 {name}，已取消更新')
         seen.add(name.casefold())
-        blob_sha = entry.get('sha')
-        size = entry.get('size')
-        if not isinstance(blob_sha, str) or not _GIT_SHA.fullmatch(blob_sha):
-            raise UpdateError(f'更新清单中 {name} 的校验值无效')
-        if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= _MAX_SCORE_BYTES:
-            raise UpdateError(f'更新清单中 {name} 的文件大小无效')
-        scores.append(RemoteScore(name=name, blob_sha=blob_sha.lower(), size=size))
-
-    if not scores:
-        raise UpdateError('GitHub 曲库中没有可更新的 TXT、MID、MIDI、MDI 或 RMI 文件')
+        sha, size = entry.get('sha'), entry.get('size')
+        if not isinstance(sha, str) or not _GIT_SHA.fullmatch(sha):
+            raise UpdateError(f'曲库文件 {name} 校验值无效')
+        if type(size) is not int or not 0 < size <= _MAX_SCORE_BYTES:
+            raise UpdateError(f'曲库文件 {name} 大小无效')
+        if name == SCORE_MANIFEST_NAME:
+            manifest = sha.lower()
+        else:
+            scores.append(RemoteScore(name, sha.lower(), size, revision))
+    if not scores or not manifest:
+        raise UpdateError('GitHub 曲库未提供有效的内置曲谱和清单')
+    raw = _read_url(f'{RAW}/{revision}/scores/{SCORE_MANIFEST_NAME}', _MAX_MANIFEST_BYTES,
+                    resource='曲库归属清单', cancel=cancel)
+    if git_blob_sha(raw) != manifest:
+        raise UpdateError('远端曲目清单校验失败，已停止同步')
+    try:
+        names = _parse_manifest(raw.decode('utf-8'))
+    except UnicodeError as exc:
+        raise UpdateError('远端曲目清单编码无效') from exc
+    if names != {score.name for score in scores}:
+        raise UpdateError('远端文件与内置曲目清单不一致，已停止同步')
     return tuple(sorted(scores, key=lambda score: score.name.casefold()))
 
 
 class ScoreUpdater:
-    def __init__(self, scores_dir: str | Path):
+    def __init__(self, scores_dir: str | Path, *, cancel: Event | None = None):
         self.scores_dir = Path(scores_dir)
+        self.cancel = cancel
+
+    def _snapshot(self, names):
+        # Detect edits between the preview, the download and the first write.
+        result = []
+        for name in sorted({SCORE_MANIFEST_NAME, *names}):
+            path = self.scores_dir / name
+            if path.is_symlink():
+                raise UpdateError(f'拒绝替换链接文件 {name}')
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                result.append((name, None))
+            else:
+                if not path.is_file():
+                    raise UpdateError(f'更新目标不是普通文件 {name}')
+                result.append((name, info.st_size, info.st_mtime_ns, info.st_ino))
+        return tuple(result)
 
     def managed_score_names(self) -> set[str]:
         return self._load_managed_scores()
@@ -201,20 +220,29 @@ class ScoreUpdater:
         return None
 
     def check_for_updates(self) -> UpdateCheck:
-        remote_scores = _fetch_remote_scores()
+        remote_scores = _fetch_remote_scores(self.cancel)
+        checkpoint(self.cancel)
         managed_scores = self._load_managed_scores()
         matched_names: set[str] = set()
         updates: list[RemoteScore] = []
         local_conflicts: list[str] = []
+        added = []
         for remote in remote_scores:
+            checkpoint(self.cancel)
             path = self.scores_dir / remote.name
             try:
                 managed_name = self._matching_managed_name(remote.name, managed_scores)
                 if managed_name is not None:
                     matched_names.add(managed_name)
+                if managed_name is None and path.exists():
+                    local_conflicts.append(remote.name)
+                    continue
+                if path.stat().st_size > _MAX_SCORE_BYTES * 2:
+                    raise UpdateError(f'本地曲谱 {remote.name} 过大，请先检查此文件')
                 local_data = path.read_bytes()
             except FileNotFoundError:
                 updates.append(remote)
+                added.append(remote.name)
                 continue
             except OSError as exc:
                 raise UpdateError(f'无法读取本地曲谱 {remote.name}：{exc}') from exc
@@ -232,7 +260,8 @@ class ScoreUpdater:
             updates=tuple(updates),
             total=len(remote_scores),
             local_conflicts=tuple(local_conflicts),
-            removed=removed,
+            removed=removed, added=tuple(added),
+            snapshot=self._snapshot([item.name for item in updates] + list(removed)),
         )
 
     def install_updates(
@@ -241,7 +270,10 @@ class ScoreUpdater:
         progress: ProgressCallback | None = None,
         *,
         removed: tuple[str, ...] = (),
+        snapshot: tuple = (),
+        committing: Callable[[], None] | None = None,
     ) -> InstallResult:
+        checkpoint(self.cancel)
         if not updates and not removed:
             return InstallResult(installed=(), backup_dir=None)
         if any(not _valid_score_name(update.name) for update in updates):
@@ -270,6 +302,10 @@ class ScoreUpdater:
         updated_managed = (managed_scores | update_names) - set(removed)
         manifest_changed = updated_managed != managed_scores
 
+        watched = [item.name for item in updates] + list(removed)
+        initial = self._snapshot(watched)
+        if snapshot and snapshot != initial:
+            raise UpdateError('检查后本地曲库已变化，请重新检查更新')
         installed: list[Path] = []
         removed_paths: list[Path] = []
         replaced: list[tuple[Path, Path | None]] = []
@@ -278,7 +314,9 @@ class ScoreUpdater:
             with tempfile.TemporaryDirectory(prefix='.update-', dir=self.scores_dir) as staging_name:
                 staging = Path(staging_name)
                 for index, update in enumerate(updates, 1):
+                    checkpoint(self.cancel)
                     data = self._download(update)
+                    checkpoint(self.cancel)
                     staged_path = staging / update.name
                     staged_path.write_bytes(data)
                     try:
@@ -288,13 +326,23 @@ class ScoreUpdater:
                     if progress:
                         progress(index, len(updates), update.name)
 
+                checkpoint(self.cancel)
                 if self._load_managed_scores() != managed_scores:
                     raise UpdateError('下载期间本地曲库清单已变化，请重新检查更新')
+
+                if self._snapshot(watched) != initial:
+                    for name in update_names - managed_scores:
+                        if (self.scores_dir / name).exists():
+                            raise UpdateError(f'本地同名曲谱 {name} 已保留，请重新检查更新')
+                    raise UpdateError('下载期间本地曲谱已变化，请重新检查更新')
 
                 if manifest_changed:
                     (staging / SCORE_MANIFEST_NAME).write_text(
                         self._serialize_manifest(updated_managed), encoding='utf-8')
 
+                if committing:
+                    committing()
+                checkpoint(self.cancel)
                 for name in removed:
                     target = self.scores_dir / name
                     if not target.exists():
@@ -366,24 +414,7 @@ class ScoreUpdater:
             return set()
         except (OSError, UnicodeDecodeError) as exc:
             raise UpdateError(f'无法读取 Git 曲目清单：{exc}') from exc
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise UpdateError('Git 曲目清单格式损坏，已取消更新') from exc
-        if (not isinstance(data, dict) or data.get('version') != 1
-                or not isinstance(data.get('scores'), list)):
-            raise UpdateError('Git 曲目清单格式不正确，已取消更新')
-
-        managed: set[str] = set()
-        seen: set[str] = set()
-        for name in data['scores']:
-            if not _valid_score_name(name):
-                raise UpdateError('Git 曲目清单包含无效文件名，已取消更新')
-            if name.casefold() in seen:
-                raise UpdateError(f'Git 曲目清单包含重复曲目 {name}，已取消更新')
-            seen.add(name.casefold())
-            managed.add(name)
-        return managed
+        return _parse_manifest(raw)
 
     @staticmethod
     def _serialize_manifest(scores: set[str]) -> str:
@@ -391,9 +422,11 @@ class ScoreUpdater:
         return json.dumps(payload, ensure_ascii=False, indent=2) + '\n'
 
     def _download(self, update: RemoteScore) -> bytes:
+        if update.revision != _BRANCH and not _GIT_SHA.fullmatch(update.revision):
+            raise UpdateError('曲库版本无效')
         data = _read_url(
-            f'{_RAW_ROOT}/{quote(update.name, safe="")}',
-            _MAX_SCORE_BYTES,
+            f'{RAW}/{update.revision}/scores/{quote(update.name, safe="")}',
+            _MAX_SCORE_BYTES, cancel=self.cancel,
             resource=update.name,
         )
         if len(data) != update.size:

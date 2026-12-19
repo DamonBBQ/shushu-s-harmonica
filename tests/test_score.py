@@ -306,15 +306,82 @@ class ScoreUpdaterTests(unittest.TestCase):
 
     def test_duplicate_windows_score_names_do_not_start_an_update(self):
         entries = [
-            {'type': 'file', 'name': name, 'size': 1, 'sha': 'a' * 40}
+            {'type': 'blob', 'mode': '100644', 'path': 'scores/' + name, 'size': 1, 'sha': 'a' * 40}
             for name in ('Song.mid', 'song.MID')
         ]
-        with patch('core.updater._read_url', return_value=json.dumps(entries).encode()):
+        with patch('core.updater._read_url', side_effect=[
+                json.dumps({'object': {'type': 'commit', 'sha': 'b' * 40}}).encode(),
+                json.dumps({'tree': entries, 'truncated': False}).encode()]):
             with self.assertRaisesRegex(UpdateError, '重复曲目'):
                 self.updater.check_for_updates()
         self.write_manifest(['Song.mid', 'song.MID'])
         with self.assertRaisesRegex(UpdateError, '重复曲目'):
             self.updater.managed_score_names()
+
+    def test_pinned_revision_is_used_for_tree_manifest_and_song(self):
+        revision = 'a' * 40
+        name, song = 'song.txt', b'1 2 3'
+        manifest = json.dumps({'version': 1, 'scores': [name]}).encode()
+        entries = [{'type': 'blob', 'mode': '100644', 'path': 'scores/' + file,
+                    'size': len(data), 'sha': git_blob_sha(data)}
+                   for file, data in ((name, song), ('.git-scores.json', manifest))]
+        with patch('core.updater._read_url', side_effect=[
+                json.dumps({'object': {'type': 'commit', 'sha': revision}}).encode(),
+                json.dumps({'tree': entries, 'truncated': False}).encode(), manifest, song]) as request:
+            check = self.updater.check_for_updates()
+            self.assertEqual(check.added, (name,))
+            self.updater.install_updates(check.updates, snapshot=check.snapshot)
+            self.assertEqual((self.scores_dir / name).read_bytes(), song)
+        for call in request.call_args_list[1:]:
+            self.assertIn(revision, call.args[0])
+
+    def test_incomplete_index_never_proposes_deletions(self):
+        self.write_manifest(['old.txt'])
+        manifest = json.dumps({'version': 1, 'scores': ['old.txt']}).encode()
+        entries = [{'type': 'blob', 'mode': '100644', 'path': 'scores/' + file,
+                    'size': len(data), 'sha': git_blob_sha(data)}
+                   for file, data in (('other.txt', b'1'), ('.git-scores.json', manifest))]
+        for truncated in (True, False):
+            with patch('core.updater._read_url', side_effect=[
+                    json.dumps({'object': {'type': 'commit', 'sha': 'b' * 40}}).encode(),
+                    json.dumps({'tree': entries, 'truncated': truncated}).encode(), manifest]):
+                with self.assertRaisesRegex(UpdateError, '不完整|不一致'):
+                    self.updater.check_for_updates()
+
+    def test_edits_after_preview_or_during_download_cancel_entire_batch(self):
+        target = self.scores_dir / 'my.txt'
+        self.write_manifest([target.name])
+        for stage in ('preview', 'download'):
+            target.write_bytes(b'1')
+            incoming = self.remote(target.name, b'2')
+            with patch('core.updater._fetch_remote_scores', return_value=(incoming,)):
+                check = self.updater.check_for_updates()
+            if stage == 'preview':
+                target.write_bytes(b'2 3 4')
+
+            def download(update):
+                target.write_bytes(b'2 3 4')
+                return b'2'
+            with patch.object(self.updater, '_download', side_effect=download):
+                with self.assertRaisesRegex(UpdateError, '已变化'):
+                    self.updater.install_updates(check.updates, snapshot=check.snapshot)
+            self.assertEqual(target.read_bytes(), b'2 3 4')
+
+    def test_cancel_during_staging_leaves_removals_and_manifest_untouched(self):
+        from threading import Event
+        from core.update_http import UpdateCancelled
+        cancel = Event()
+        updater = ScoreUpdater(self.scores_dir, cancel=cancel)
+        self.write_manifest(['old.txt'])
+        (self.scores_dir / 'old.txt').write_bytes(b'1')
+        with patch.object(updater, '_download', return_value=b'2'):
+            with self.assertRaises(UpdateCancelled):
+                updater.install_updates((self.remote('new.txt', b'2'),), lambda *_: cancel.set(),
+                                        removed=('old.txt',))
+        self.assertEqual(updater.managed_score_names(), {'old.txt'})
+        self.assertEqual((self.scores_dir / 'old.txt').read_bytes(), b'1')
+        self.assertFalse((self.scores_dir / 'new.txt').exists())
+        self.assertFalse(list(self.scores_dir.glob('.update-*')))
 
     def test_score_made_local_during_download_is_not_overwritten(self):
         self.write_manifest(['song.txt'])
@@ -495,8 +562,8 @@ class ScoreUpdaterTests(unittest.TestCase):
         original = b'TITLE=local\nBPM=60\n1 2\n'
         (self.scores_dir / 'local.txt').write_bytes(original)
 
-        with (patch('core.updater.urlopen', side_effect=URLError('offline')) as opener,
-              patch('core.updater.time.sleep') as sleep):
+        with (patch('core.update_http.urlopen', side_effect=URLError('offline')) as opener,
+              patch('core.update_http.time.sleep') as sleep):
             with self.assertRaisesRegex(UpdateError, '无法连接 GitHub.*曲库清单'):
                 self.updater.check_for_updates()
 
@@ -506,41 +573,41 @@ class ScoreUpdaterTests(unittest.TestCase):
 
     def test_score_read_retries_connection_reset(self):
         reset = URLError(ConnectionResetError(10054, 'connection reset'))
-        with (patch('core.updater.urlopen', side_effect=(
+        with (patch('core.update_http.urlopen', side_effect=(
                 reset, Response(b'{}', {'Content-Length': '2'}))) as opener,
-              patch('core.updater.time.sleep') as sleep):
+              patch('core.update_http.time.sleep') as sleep):
             self.assertEqual(_read_url('https://github.com/scores', 10), b'{}')
         self.assertEqual(opener.call_count, 2)
         sleep.assert_called_once_with(1)
 
     def test_score_read_retries_incomplete_response(self):
-        with (patch('core.updater.urlopen', side_effect=(
+        with (patch('core.update_http.urlopen', side_effect=(
                 Response(b'{', {'Content-Length': '2'}),
                 Response(b'{}', {'Content-Length': '2'}))) as opener,
-              patch('core.updater.time.sleep')):
+              patch('core.update_http.time.sleep')):
             self.assertEqual(_read_url('https://github.com/scores', 10), b'{}')
         self.assertEqual(opener.call_count, 2)
 
     def test_score_read_retries_incomplete_read_exception(self):
-        with (patch('core.updater.urlopen', side_effect=(
+        with (patch('core.update_http.urlopen', side_effect=(
                 IncompleteRead(b'{', 1), Response(b'{}', {'Content-Length': '2'}))) as opener,
-              patch('core.updater.time.sleep')):
+              patch('core.update_http.time.sleep')):
             self.assertEqual(_read_url('https://github.com/scores', 10), b'{}')
         self.assertEqual(opener.call_count, 2)
 
     def test_score_download_retries_reset_and_verifies_blob(self):
         data = b'TITLE=new\nBPM=60\n1 2\n'
         reset = URLError(ConnectionResetError(10054, 'connection reset'))
-        with (patch('core.updater.urlopen', side_effect=(
+        with (patch('core.update_http.urlopen', side_effect=(
                 reset, Response(data, {'Content-Length': str(len(data))}))) as opener,
-              patch('core.updater.time.sleep')):
+              patch('core.update_http.time.sleep')):
             self.assertEqual(self.updater._download(self.remote('new.txt', data)), data)
         self.assertEqual(opener.call_count, 2)
 
     def test_score_read_does_not_retry_rate_limit(self):
         error = HTTPError('https://github.com/scores', 429, 'Too Many Requests', {}, BytesIO())
-        with (patch('core.updater.urlopen', side_effect=error) as opener,
-              patch('core.updater.time.sleep') as sleep):
+        with (patch('core.update_http.urlopen', side_effect=error) as opener,
+              patch('core.update_http.time.sleep') as sleep):
             with self.assertRaisesRegex(UpdateError, '请求过于频繁'):
                 _read_url('https://github.com/scores', 10)
         self.assertEqual(opener.call_count, 1)

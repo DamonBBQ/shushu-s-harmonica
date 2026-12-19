@@ -119,7 +119,7 @@ BPM=100
 
 ### 6.4 联网曲库更新
 
-- 更新源固定为 GitHub 仓库 `DamonBBQ/shushu-s-harmonica` 的 `main` 分支 `scores/` 目录，通过 HTTPS Contents API 获取文件名、大小和 Git blob SHA。
+- 更新源固定为 GitHub 仓库 `DamonBBQ/shushu-s-harmonica` 的 `main` 分支 `scores/` 目录，通过 [Git 引用接口](https://docs.github.com/en/rest/git/refs#get-a-reference)固定提交，再用 [Git 树接口](https://docs.github.com/en/rest/git/trees#get-a-tree)核对文件名、大小、类型和 Git blob SHA。拒绝截断的目录结果，远端归属清单和文件集合须一致。
 - `scores/.git-scores.json` 是曲目归属清单。只有清单内的文件属于 Git 内置曲目，允许被联网更新覆盖；未列入清单的文件视为本地曲目，即使与远端同名也跳过并报告保留。
 - 远端新增且本地不存在的曲目可以安装，成功后自动加入归属清单；远端已消失的 Git 曲目会先备份再删除并移出清单。清单缺失时不会覆盖任何已有文件，清单损坏则停止更新。
 - 本地 Git 曲目按 Git blob 规则计算校验值；Windows 检出的 TXT 会将 CRLF 规范化后比较，避免把换行差异误判为曲谱更新。
@@ -130,12 +130,12 @@ BPM=100
 
 ### 6.5 完整程序更新
 
-- 仅 Windows 的 PyInstaller 冻结模式启用完整更新。程序版本由 `core/version.py` 统一提供，更新源为同一仓库的最新 GitHub Release。
+- 仅 Windows 的 PyInstaller 冻结模式启用完整更新。程序版本由 `core/version.py` 统一提供，更新源为同一仓库的[最新正式 Release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)。程序和曲库检测独立汇总，单项失败会显示原因。
 - 发布资产必须命名为 `HarmonicaPlayer-<版本>-windows-x64.zip`，并附带同名 `.sha256` 文件。ZIP 顶层为 `HarmonicaPlayer/`，其中包含 EXE、`_internal/`、`app-version.txt` 和 `scores/`。
-- 更新包与校验文件使用 GitHub 官方 Release Asset API，并以 `application/octet-stream` 请求资源；仅接受本仓库的 HTTPS Asset API 地址，避免 `github.com` 文件下载域名在部分网络环境下超时。下载使用流式写入和独立大小上限，核对 Release 声明大小及 SHA-256。元数据、校验文件和更新包请求遇到连接重置、超时或可重试 HTTP 状态时最多尝试 3 次；包下载先写入临时文件，完整校验通过后才原子替换，失败时清理半包并保留已有目标文件。解压拒绝路径穿越、绝对路径、符号链接、重复文件名和过量解压数据，并验证版本标记与运行依赖。
-- 暂存目录位于程序目录同级。合并曲库时，以旧 `.git-scores.json` 判断归属：清单内内置谱采用新包，清单外本地谱复制进新包；本地同名文件按 Windows 大小写不敏感规则优先保留，并从新清单移除其 Git 归属，避免下次被误覆盖。既有 `.update-backups/` 一并保留。
-- 用户确认后启动带 BOM 的 Windows PowerShell 更新助手。助手等待原进程退出，按清单移出旧程序文件并移入新文件，保留目录中的本地资料。如果替换或启动失败，按已完成的移动记录尝试回滚。失败日志位于程序目录旁的 `.HarmonicaPlayer-update.log`。
-- 更新过程中禁止演奏和切窗。退出前同步 QSettings、停止演奏并注销热键。源码模式不下载或执行程序更新包。
+- 更新包与校验文件使用 GitHub 官方 [Release Asset API](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)，并以 `application/octet-stream` 请求资源；仅接受本仓库的 HTTPS Asset API 地址，避免 `github.com` 文件下载域名在部分网络环境下超时。下载使用流式写入和独立大小上限，核对 Release 声明大小及 SHA-256。元数据、校验文件和更新包请求遇到连接重置、超时或可重试 HTTP 状态时最多尝试 3 次；下载先写入临时文件。重试会携带已下载的偏移量，只有匹配的 206 响应才能续写，收到 200 响应则从头开始。完整校验通过后才原子替换，失败时清理半包并保留已有目标文件。解压拒绝路径穿越、绝对路径、符号链接、重复文件名和过量解压数据，并验证版本标记与运行依赖。
+- 暂存目录位于程序目录同级。合并曲库时，以旧 `.git-scores.json` 判断归属：清单内内置谱采用新包，清单外本地谱原地保留；本地同名文件按 Windows 大小写不敏感规则优先保留，并从新清单移除其 Git 归属，避免下次被误覆盖。既有 `.update-backups/` 一并保留。
+- 用户确认后启动带 BOM 的 Windows PowerShell 更新助手。助手等待原进程退出，按清单移出旧程序文件并移入新文件，保留目录中的本地资料。移动前重新校验曲目清单和原内置谱的 SHA-256。如果替换失败、无法启动或新进程在 3 秒内退出，按已完成的移动记录尝试回滚。失败日志位于程序目录旁的 `.HarmonicaPlayer-update.log`。
+- 后台启动检查不阻止演奏。手动更新窗口开启时暂停响应演奏快捷键。退出前同步 QSettings、停止演奏并注销热键。源码模式不下载或执行程序更新包。
 
 ## 7. 映射层设计
 

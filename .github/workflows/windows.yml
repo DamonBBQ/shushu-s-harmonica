@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ['v*.*.*']
     paths:
       - '.github/workflows/windows.yml'
       - 'build_exe.bat'
@@ -59,3 +60,32 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: HarmonicaPlayer-windows-x64
+          path: dist
+      - name: Verify the tag and both release files
+        run: |
+          version=$(python3 -c 'from tools.publish_release import read_version; print(read_version())')
+          test "$GITHUB_REF_NAME" = "v$version"
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
+          test -s "dist/HarmonicaPlayer-$version-windows-x64.zip.sha256"
+          python3 tools/publish_release.py --dry-run --repo "$GITHUB_REPOSITORY"
+      - name: Publish the tested ZIP and checksum together
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/publish_release.py --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --notes-file "docs/releases/$GITHUB_REF_NAME.md" --no-clobber

@@ -9,6 +9,7 @@ import zipfile
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
@@ -20,6 +21,7 @@ from core.app_updater import (
     _read_url,
     parse_version,
 )
+from core.update_http import UpdateCancelled
 from core.version import __version__
 
 
@@ -45,6 +47,9 @@ class ApplicationUpdaterTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.updater = ApplicationUpdater()
+        sleeper = patch('core.update_http.time.sleep')
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
 
     @staticmethod
     def release(data=b'package', version='1.1.0'):
@@ -121,11 +126,12 @@ class ApplicationUpdaterTests(unittest.TestCase):
             self.assertIsNone(self.updater.check_for_update('1.1.0'))
             self.assertIsNone(self.updater.check_for_update('2.0.0'))
 
-    def test_check_falls_back_to_scores_when_release_has_no_windows_package(self):
+    def test_check_reports_incomplete_release_when_windows_package_missing(self):
         with patch('core.app_updater._read_url', return_value=json.dumps({
                 'tag_name': 'v1.1.0', 'draft': False, 'prerelease': False, 'assets': [],
         }).encode()):
-            self.assertIsNone(self.updater.check_for_update('1.0.0'))
+            with self.assertRaisesRegex(UpdateError, '尚未就绪'):
+                self.updater.check_for_update('1.0.0')
 
     def test_check_rejects_untrusted_download_host(self):
         release = self.release()
@@ -172,12 +178,12 @@ class ApplicationUpdaterTests(unittest.TestCase):
 
     def test_metadata_read_retries_connection_reset(self):
         reset = URLError(ConnectionResetError('connection reset'))
-        with patch('core.app_updater.urlopen', side_effect=(reset, Response(b'ok'))) as opener:
+        with patch('core.update_http.urlopen', side_effect=(reset, Response(b'ok'))) as opener:
             self.assertEqual(_read_url('https://github.com/metadata', 10), b'ok')
         self.assertEqual(opener.call_count, 2)
 
     def test_metadata_read_retries_truncated_responses(self):
-        with patch('core.app_updater.urlopen', side_effect=(
+        with patch('core.update_http.urlopen', side_effect=(
                 Response(b'{', {'Content-Length': '2'}),
                 Response(b'{}', {'Content-Length': '2'}))) as opener:
             self.assertEqual(_read_url('https://github.com/metadata', 10), b'{}')
@@ -216,6 +222,65 @@ class ApplicationUpdaterTests(unittest.TestCase):
         self.assertEqual(opener.call_count, 3)
         self.assertEqual(destination.read_bytes(), b'previous package')
         self.assertFalse((self.root / '.update.zip.part').exists())
+
+    def test_resume_range_uses_remaining_bytes_and_original_hash(self):
+        data = b'resumable'
+        release = self.release(data)
+        second = Response(data[3:], {'Content-Range': 'bytes 3-8/9', 'Content-Length': '6'})
+        second.status = 206
+        with patch('core.app_updater.urlopen', side_effect=[Response(data[:3]), second]) as fetch:
+            path = self.updater.download(release, self.root / 'new.zip')
+        self.assertEqual(fetch.call_args.args[0].get_header('Range'), 'bytes=3-')
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_wrong_resume_offset_never_commits(self):
+        partial = Response(b'rest', {'Content-Range': 'bytes 0-3/9'})
+        partial.status = 206
+        with patch('core.app_updater.urlopen', side_effect=[Response(b'part'), partial]):
+            with self.assertRaisesRegex(UpdateError, '续传范围'):
+                self.updater.download(self.release(), self.root / 'new.zip')
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_cancelled_download_keeps_previous_zip_and_cleans_up(self):
+        cancel = Event()
+        updater = ApplicationUpdater(cancel=cancel)
+        dest = self.root / 'app.zip'
+        dest.write_bytes(b'original')
+        with patch('core.app_updater.urlopen', return_value=Response(b'package')):
+            with self.assertRaises(UpdateCancelled):
+                updater.download(self.release(), dest, lambda *_: cancel.set())
+        self.assertEqual(list(self.root.iterdir()), [dest])
+        self.assertEqual(dest.read_bytes(), b'original')
+
+    def test_reject_duplicate_asset_unfinished_asset_or_inconsistent_digest(self):
+        release = self.release()
+        for invalid in ('duplicate', 'pending', 'mismatch', 'wrong_name'):
+            meta = self.metadata(release)
+            checksum = release.sha256
+            if invalid == 'duplicate':
+                meta['assets'].append(meta['assets'][0])
+            elif invalid == 'pending':
+                meta['assets'][0]['state'] = 'starter'
+            elif invalid == 'mismatch':
+                meta['assets'][0]['digest'] = 'sha256:' + 'a' * 64
+            else:
+                checksum += '  wrong.zip'
+            with self.subTest(invalid=invalid), patch('core.app_updater._read_url', side_effect=[
+                    json.dumps(meta).encode(), checksum.encode()]):
+                with self.assertRaises(UpdateError):
+                    self.updater.check_for_update('1.0.0')
+
+    def test_update_extraction_honors_cancellation_and_windows_paths(self):
+        archive = self.root / 'pkg.zip'
+        cancel = Event()
+        cancel.set()
+        for name in ('nul.mid', 'name. ', 'bad?.mid'):
+            with zipfile.ZipFile(archive, 'w') as package:
+                package.writestr('HarmonicaPlayer/scores/' + name, '1')
+            with self.assertRaises(UpdateCancelled):
+                self.updater._extract_package(archive, self.root / 'out', cancel)
+            with self.assertRaisesRegex(UpdateError, '路径'):
+                self.updater._extract_package(archive, self.root / 'out')
 
     def make_package(self):
         install_dir = self.root / 'HarmonicaPlayer'
@@ -259,9 +324,11 @@ class ApplicationUpdaterTests(unittest.TestCase):
         self.assertEqual((app_dir / 'HarmonicaPlayer.exe').read_bytes(), b'new executable')
         self.assertEqual((app_dir / '_internal/python312.dll').read_bytes(), b'dependency')
         self.assertIn('TITLE=new', (app_dir / 'scores/built-in.txt').read_text(encoding='utf-8'))
-        self.assertIn('TITLE=custom', (app_dir / 'scores/custom.txt').read_text(encoding='utf-8'))
-        self.assertIn('TITLE=local conflict', (app_dir / 'scores/new.txt').read_text(encoding='utf-8'))
-        self.assertEqual((app_dir / 'scores/.update-backups/previous.txt').read_text(encoding='utf-8'), 'backup')
+        self.assertFalse((app_dir / 'scores/custom.txt').exists())
+        self.assertIn('TITLE=custom', (scores_dir / 'custom.txt').read_text(encoding='utf-8'))
+        self.assertFalse((app_dir / 'scores/new.txt').exists())
+        self.assertIn('TITLE=local conflict', (scores_dir / 'new.txt').read_text(encoding='utf-8'))
+        self.assertEqual((scores_dir / '.update-backups/previous.txt').read_text(encoding='utf-8'), 'backup')
         manifest = json.loads((app_dir / 'scores/.git-scores.json').read_text(encoding='utf-8'))
         self.assertEqual(set(manifest['scores']), {'built-in.txt'})
         self.assertEqual((scores_dir / 'built-in.txt').read_text(encoding='utf-8'),
@@ -294,7 +361,7 @@ class ApplicationUpdaterTests(unittest.TestCase):
                         .isdisjoint(old | new))
         self.assertEqual((install_dir / '个人导出.mid').read_bytes(), b'export')
 
-    def exercise_update_helper(self, fail_restart):
+    def exercise_update_helper(self, fail_restart, *, edit=False, early_exit=False):
         install_dir, scores_dir, data = self.make_package()
         (install_dir / '_internal').mkdir()
         (install_dir / '_internal/old.dll').write_bytes(b'old runtime')
@@ -308,6 +375,10 @@ class ApplicationUpdaterTests(unittest.TestCase):
         # Run the real file transaction against a temporary directory only.
         # Stub process startup so the test never invokes a generated executable.
         stub = "throw 'restart failed'" if fail_restart else 'return'
+        if edit:
+            (scores_dir / 'built-in.txt').write_text('TITLE=edited\n2', encoding='utf-8')
+        if early_exit:
+            stub = '$obj = New-Object PSObject; $obj | Add-Member ScriptMethod WaitForExit { $true }; return $obj'
         script = prepared.script_path.read_text(encoding='utf-8-sig')
         prepared.script_path.write_text(
             'function Start-Process($FilePath, $WorkingDirectory) { ' + stub + ' }\n' + script,
@@ -327,9 +398,12 @@ class ApplicationUpdaterTests(unittest.TestCase):
                          b'old executable' if fail_restart else b'new executable')
         self.assertEqual((install_dir / '_internal/old.dll').exists(), fail_restart)
         self.assertEqual((install_dir / '_internal/python312.dll').exists(), not fail_restart)
-        self.assertIn('TITLE=old' if fail_restart else 'TITLE=new',
+        self.assertIn('TITLE=edited' if edit else 'TITLE=old' if fail_restart else 'TITLE=new',
                       (scores_dir / 'built-in.txt').read_text(encoding='utf-8'))
         self.assertEqual(Path(config['log_path']).exists(), fail_restart)
+        if not fail_restart:
+            backup, = (scores_dir / '.update-backups').glob('app-*/built-in.txt')
+            self.assertIn('TITLE=old', backup.read_text(encoding='utf-8'))
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows update helper only')
     def test_update_helper_preserves_files_beside_the_executable(self):
@@ -338,6 +412,14 @@ class ApplicationUpdaterTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'Windows update helper only')
     def test_update_helper_restores_owned_files_if_restart_fails(self):
         self.exercise_update_helper(fail_restart=True)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows update helper only')
+    def test_update_helper_aborts_on_late_user_edit(self):
+        self.exercise_update_helper(fail_restart=True, edit=True)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows update helper only')
+    def test_update_helper_rolls_back_early_exit(self):
+        self.exercise_update_helper(fail_restart=True, early_exit=True)
 
     def test_prepare_preserves_case_variant_local_score(self):
         install_dir, scores_dir, data = self.make_package()
@@ -353,9 +435,9 @@ class ApplicationUpdaterTests(unittest.TestCase):
         self.addCleanup(prepared.cleanup)
         app_scores = prepared.staging_dir / 'payload' / 'HarmonicaPlayer' / 'scores'
         names = {path.name for path in app_scores.iterdir() if path.suffix.lower() == '.txt'}
-        self.assertIn('NEW.TXT', names)
+        self.assertNotIn('NEW.TXT', names)
         self.assertNotIn('new.txt', names)
-        self.assertIn('local case variant', (app_scores / 'NEW.TXT').read_text(encoding='utf-8'))
+        self.assertIn('local case variant', (scores_dir / 'NEW.TXT').read_text(encoding='utf-8'))
         manifest = json.loads((app_scores / '.git-scores.json').read_text(encoding='utf-8'))
         self.assertEqual(manifest['scores'], ['built-in.txt'])
 

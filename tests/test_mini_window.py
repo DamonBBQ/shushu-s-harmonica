@@ -14,6 +14,7 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QListWidget, QMessageBox, QPushButton, QSlider
 
+from core.app_updater import ApplicationRelease, ApplicationUpdater, PreparedUpdate
 from core.engine import PlaybackOptions
 from core.input_backend import DryRunBackend
 from core.midi_preprocess import MidiPreprocessOptions
@@ -1224,165 +1225,184 @@ class MiniWindowTest(unittest.TestCase):
         self.assertEqual(window.list_scores.currentRow(), 2)
         self.assertFalse(window._player.active)
 
-    def test_check_updates_reports_latest_without_blocking_ui(self):
-        check = UpdateCheck(updates=(), total=3)
-        with (patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=check),
-              patch.object(main_window.QMessageBox, 'information') as information):
-            self.window.btn_update.click()
-            self.wait_for(lambda: not self.window._updating)
+    def check_center(self, scores=None, release=None, packaged=True):
+        center = self.window._updates
+        center.packaged = packaged
+        check = scores or UpdateCheck(updates=(), total=3)
+        def answer(value):
+            return {'side_effect': value} if isinstance(value, Exception) else {'return_value': value}
 
+        with (patch.object(ApplicationUpdater, 'check_for_update', **answer(release)) as app,
+              patch.object(main_window.ScoreUpdater, 'check_for_updates', **answer(check)) as library):
+            self.window.btn_update.click()
+            self.wait_for(lambda: center.job is None)
+        app.assert_called_once()
+        library.assert_called_once()
+        self.assertTrue(center.isVisible())
+        self.assertFalse(self.window._updating)
         self.assertTrue(self.window.btn_update.isEnabled())
-        self.assertIn('已是最新', self.window.lbl_update.text())
-        information.assert_called_once()
+        return center
+
+    def new_release(self):
+        return ApplicationRelease('2.0.0', 'v2.0.0', 'update.zip', '', 1000, '0' * 64,
+                                  '新版本说明 <b>保留原文</b>')
+
+    def test_check_updates_reports_latest_without_blocking_ui(self):
+        center = self.check_center()
+        self.assertIn('暂无可用更新', self.window.lbl_update.text())
+        self.assertIn('3 首', center.score_status.text())
+        self.assertFalse(center.app_action.isEnabled())
+        self.assertFalse(center.score_action.isEnabled())
+        self.assertIn('上次成功检查', center.checked_at.text())
 
     def test_update_network_failure_restores_controls(self):
-        with (patch.object(main_window.ScoreUpdater, 'check_for_updates',
-                           side_effect=UpdateError('无法连接 GitHub 更新服务器：offline')),
-              patch.object(main_window.QMessageBox, 'warning') as warning):
-            self.window.btn_update.click()
-            self.wait_for(lambda: not self.window._updating)
-
-        self.assertTrue(self.window.btn_update.isEnabled())
-        self.assertEqual(self.window.lbl_update.text(), '更新失败')
-        warning.assert_called_once()
+        center = self.check_center(UpdateError('曲库离线'), UpdateError('程序离线'))
+        self.assertIn('更新检查失败', self.window.lbl_update.text())
+        self.assertIn('程序离线', center.details.toPlainText())
+        self.assertIn('曲库离线', center.details.toPlainText())
+        self.assertEqual(center._last_check(), 0)
+        self.assertTrue(center.recheck.isEnabled())
 
     def test_program_check_failure_still_checks_scores_in_packaged_app(self):
-        check = UpdateCheck(updates=(), total=3)
-        with (patch.object(main_window.sys, 'frozen', True, create=True),
-              patch.object(main_window.ApplicationUpdater, 'check_for_update',
-                           side_effect=UpdateError('发布接口超时')),
-              patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=check) as scores,
-              patch.object(main_window.QMessageBox, 'information') as information):
-            self.window.btn_update.click()
-            self.wait_for(lambda: not self.window._updating)
+        center = self.check_center(release=UpdateError('发布接口超时'))
+        self.assertIn('发布接口超时', self.window.txt_log.toPlainText())
+        self.assertIn('未全部完成', center.status.text())
+        self.assertIn('已核对', center.score_status.text())
+        self.assertIn('失败', center.app_status.text())
 
-        scores.assert_called_once()
-        information.assert_called_once()
-        self.assertTrue(self.window.btn_update.isEnabled())
-        self.assertIn('继续检查曲库', self.window.txt_log.toPlainText())
-
-    def test_no_application_update_logs_version_and_checks_scores(self):
-        check = UpdateCheck(updates=(), total=3)
-        with (patch.object(main_window.sys, 'frozen', True, create=True),
-              patch.object(main_window.ApplicationUpdater, 'check_for_update', return_value=None),
-              patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=check) as scores,
-              patch.object(main_window.QMessageBox, 'information')):
-            self.window.btn_update.click()
-            self.wait_for(lambda: not self.window._updating)
-
-        scores.assert_called_once()
-        self.assertIn('当前版本 v', self.window.txt_log.toPlainText())
+    def test_library_failure_does_not_hide_app_release_or_enable_score_sync(self):
+        center = self.check_center(UpdateError('曲库连接失败'), self.new_release())
+        self.assertIn('v2.0.0', center.app_status.text())
+        self.assertIn('曲库连接失败', center.details.toPlainText())
+        self.assertTrue(center.app_action.isEnabled())
+        self.assertFalse(center.score_action.isEnabled())
+        self.assertEqual(self.window.btn_update.text(), '有更新')
 
     def test_update_check_reports_local_name_conflicts(self):
-        check = UpdateCheck(updates=(), total=4, local_conflicts=('d.txt',))
-        with (patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=check),
-              patch.object(main_window.QMessageBox, 'information') as information):
-            self.window.btn_update.click()
-            self.wait_for(lambda: not self.window._updating)
-
-        self.window.resize(852, 630)
-        self.app.processEvents()
-        self.assertTrue(self.window.lbl_update.wordWrap())
-        self.assertIn('保留 1 个本地同名曲目', self.window.lbl_update.text())
-        self.assertIn('本地同名曲谱', information.call_args.args[2])
+        center = self.check_center(UpdateCheck(updates=(), total=4, local_conflicts=('d.txt',)))
+        self.assertIn('保留本地同名曲谱', center.details.toPlainText())
+        self.assertIn('d.txt', center.details.toPlainText())
+        self.assertFalse(center.score_action.isEnabled())
 
     def test_update_install_refreshes_library_and_keeps_existing_scores(self):
         data = 'TITLE=第四首\nBPM=60\n7-- 1\n'.encode('utf-8')
         remote = RemoteScore(name='d.txt', blob_sha=git_blob_sha(data), size=len(data))
-        check = UpdateCheck(updates=(remote,), total=4)
-        with (patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=check),
-              patch.object(main_window.ScoreUpdater, '_download', return_value=data),
-              patch.object(main_window.QMessageBox, 'question',
-                           return_value=QMessageBox.StandardButton.Yes),
-              patch.object(main_window.QMessageBox, 'information') as information):
-            self.window.btn_update.click()
-            self.wait_for(lambda: not self.window._updating and self.window.list_scores.count() == 4)
-
-        self.assertEqual(self.window.list_scores.count(), 4)
-        self.assertTrue((main_window.SCORES_DIR / 'd.txt').is_file())
+        check = UpdateCheck(updates=(remote,), total=4, added=('d.txt',))
+        center = self.check_center(check, self.new_release())
+        self.assertTrue(center.app_action.isEnabled())
+        self.assertIn('新增 1', center.score_status.text())
+        self.assertIn('d.txt', center.details.toPlainText())
+        with (patch.object(main_window.ScoreUpdater, '_download', return_value=data),
+              patch.object(main_window.QMessageBox, 'question', return_value=QMessageBox.Yes)):
+            center.score_action.click()
+            self.wait_for(lambda: center.job is None and self.window.list_scores.count() == 4)
+        self.assertEqual((self.scores_dir / 'd.txt').read_bytes(), data)
         self.assertIn('曲库已更新', self.window.lbl_update.text())
-        self.assertTrue(self.window.btn_update.isEnabled())
-        information.assert_called_once()
+        self.assertTrue(center.app_action.isEnabled())
+        self.assertFalse(center.score_action.isEnabled())
+        self.wait_for(lambda: not self.window._reading)
 
     def test_update_removes_managed_scores_missing_from_remote(self):
         (self.scores_dir / '.git-scores.json').write_text(json.dumps({
             'version': 1, 'scores': ['a.txt'],
         }), encoding='utf-8')
         check = UpdateCheck(updates=(), total=3, removed=('a.txt',))
-        with (patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=check),
-              patch.object(main_window.QMessageBox, 'question',
-                           return_value=QMessageBox.StandardButton.Yes),
-              patch.object(main_window.QMessageBox, 'information') as information):
-            self.window.btn_update.click()
-            self.wait_for(lambda: not self.window._updating and self.window.list_scores.count() == 2)
-
+        center = self.check_center(check, UpdateError('发行版不可用'))
+        self.assertIn('移除', center.details.toPlainText())
+        with patch.object(main_window.QMessageBox, 'question', return_value=QMessageBox.No):
+            center.score_action.click()
+        self.assertTrue((self.scores_dir / 'a.txt').exists())
+        with patch.object(main_window.QMessageBox, 'question', return_value=QMessageBox.Yes):
+            center.score_action.click()
+            self.wait_for(lambda: center.job is None and self.window.list_scores.count() == 2)
         self.assertFalse((self.scores_dir / 'a.txt').exists())
-        self.assertTrue((self.scores_dir / 'b.txt').is_file())
-        self.assertTrue((self.scores_dir / 'c.txt').is_file())
+        self.assertTrue((self.scores_dir / 'b.txt').exists())
+        self.assertTrue((self.scores_dir / 'c.txt').exists())
         self.assertIn('曲库已更新（1 项变化）', self.window.lbl_update.text())
-        self.assertIn('移除 1 个', information.call_args.args[2])
+        self.assertIn('备份', center.details.toPlainText())
+        self.wait_for(lambda: not self.window._reading)
 
     def test_frozen_update_installs_complete_application_package(self):
-        release = main_window.ApplicationRelease(
-            version='1.1.0',
-            tag='v1.1.0',
-            asset_name='HarmonicaPlayer-1.1.0-windows-x64.zip',
-            download_url='https://github.com/example/releases/download/v1.1.0/update.zip',
-            size=10,
-            sha256='0' * 64,
-        )
-        prepared = Mock(spec=main_window.PreparedUpdate)
-        with (patch.object(main_window.sys, 'frozen', True, create=True),
-              patch.object(main_window.ApplicationUpdater, 'check_for_update', return_value=release),
-              patch.object(main_window.ApplicationUpdater, 'prepare_update', return_value=prepared) as prepare,
-              patch.object(main_window.ScoreUpdater, 'check_for_updates') as check_scores,
-              patch.object(main_window.QMessageBox, 'question',
-                           return_value=QMessageBox.StandardButton.Yes),
+        center = self.check_center(release=self.new_release())
+        self.assertIn('<b>保留原文</b>', center.details.toPlainText())
+        prepared = Mock(spec=PreparedUpdate)
+        with (patch.object(ApplicationUpdater, 'prepare_update', return_value=prepared) as prepare,
+              patch.object(main_window.QMessageBox, 'question', return_value=QMessageBox.Yes),
               patch.object(self.window, 'close') as close):
-            self.window.btn_update.click()
+            center.app_action.click()
             self.wait_for(lambda: prepared.launch.called and close.called)
-
         prepare.assert_called_once()
-        check_scores.assert_not_called()
         prepared.launch.assert_called_once_with()
         prepared.cleanup.assert_not_called()
         self.assertFalse(self.window._updating)
 
     def test_cancelling_application_update_restores_controls(self):
-        release = main_window.ApplicationRelease(
-            version='1.1.0', tag='v1.1.0', asset_name='update.zip',
-            download_url='https://github.com/example/update.zip', size=10, sha256='0' * 64,
-        )
-        with (patch.object(main_window.sys, 'frozen', True, create=True),
-              patch.object(main_window.ApplicationUpdater, 'check_for_update', return_value=release),
-              patch.object(main_window.ApplicationUpdater, 'prepare_update') as prepare,
-              patch.object(main_window.QMessageBox, 'question',
-                           return_value=QMessageBox.StandardButton.No)):
-            self.window.btn_update.click()
+        center = self.check_center(release=self.new_release())
+        prepared = Mock(spec=PreparedUpdate)
+        with (patch.object(ApplicationUpdater, 'prepare_update', return_value=prepared),
+              patch.object(main_window.QMessageBox, 'question', return_value=QMessageBox.No)):
+            center.app_action.click()
             self.wait_for(lambda: not self.window._updating)
-
-        prepare.assert_not_called()
+        prepared.cleanup.assert_called_once()
+        prepared.launch.assert_not_called()
         self.assertTrue(self.window.btn_update.isEnabled())
         self.assertIn('已取消', self.window.lbl_update.text())
 
     def test_application_package_failure_restores_controls(self):
-        release = main_window.ApplicationRelease(
-            version='1.1.0', tag='v1.1.0', asset_name='update.zip',
-            download_url='https://github.com/example/update.zip', size=10, sha256='0' * 64,
-        )
-        with (patch.object(main_window.sys, 'frozen', True, create=True),
-              patch.object(main_window.ApplicationUpdater, 'check_for_update', return_value=release),
-              patch.object(main_window.ApplicationUpdater, 'prepare_update',
-                           side_effect=UpdateError('校验失败')),
-              patch.object(main_window.QMessageBox, 'question',
-                           return_value=QMessageBox.StandardButton.Yes),
-              patch.object(main_window.QMessageBox, 'warning') as warning):
-            self.window.btn_update.click()
-            self.wait_for(lambda: not self.window._updating)
-
+        center = self.check_center(release=self.new_release())
+        with patch.object(ApplicationUpdater, 'prepare_update', side_effect=UpdateError('校验失败')):
+            center.app_action.click()
+            self.wait_for(lambda: center.job is None)
         self.assertTrue(self.window.btn_update.isEnabled())
-        self.assertEqual(self.window.lbl_update.text(), '更新失败')
-        warning.assert_called_once()
+        self.assertIn('校验失败', center.details.toPlainText())
+        self.assertTrue(center.app_action.isEnabled())
+
+    def test_source_checkout_cannot_install_an_application_package(self):
+        center = self.check_center(release=self.new_release(), packaged=False)
+        with (patch('ui.update_center.QDesktopServices.openUrl', return_value=True) as browser,
+              patch.object(ApplicationUpdater, 'prepare_update') as prepare):
+            center.app_action.click()
+            browser.assert_called_once()
+            prepare.assert_not_called()
+        self.assertIn('源码', center.details.toPlainText())
+
+    def test_cancel_check_cannot_deliver_late_results_or_start_another_job(self):
+        center = self.window._updates
+        center.packaged = True
+        started, resume = Event(), Event()
+        def delayed(*args):
+            started.set()
+            resume.wait(2)
+            return self.new_release()
+        with (patch.object(ApplicationUpdater, 'check_for_update', side_effect=delayed) as app,
+              patch.object(main_window.ScoreUpdater, 'check_for_updates') as library):
+            self.window.btn_update.click()
+            self.wait_for(started.is_set)
+            self.window._check_for_updates()
+            center.dismiss.click()
+            resume.set()
+            self.wait_for(lambda: center.job is None)
+        app.assert_called_once()
+        library.assert_not_called()
+        self.assertTrue(self.window.btn_update.isEnabled())
+        self.assertFalse(center.app_action.isEnabled())
+        self.assertIn('已取消', center.status.text())
+
+    def test_opt_in_daily_check_only_marks_the_header(self):
+        center = self.window._updates
+        with (patch.object(ApplicationUpdater, 'check_for_update', return_value=self.new_release()) as app,
+              patch.object(main_window.ScoreUpdater, 'check_for_updates', return_value=UpdateCheck((), 3))):
+            center.startup_check()
+            app.assert_not_called()
+            center.auto.setChecked(True)
+            center.startup_check()
+            self.assertFalse(self.window._updating)
+            self.assertTrue(self.window.btn_play.isEnabled())
+            self.wait_for(lambda: center.job is None)
+            self.assertFalse(center.isVisible())
+            self.assertEqual(self.window.btn_update.text(), '有更新')
+            center.startup_check()
+            app.assert_called_once()
 
     @staticmethod
     def without_countdown(**options):
