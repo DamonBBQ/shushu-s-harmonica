@@ -298,7 +298,7 @@ class Player:
             key_pressed = True
 
             # Use the scheduled tail gap to absorb a late wakeup without moving the next onset.
-            release_at = max(slot_end - _GAP, time.perf_counter() + _MIN_HOLD)
+            release_at = max(slot_end - note.gap_ms / 1000, time.perf_counter() + _MIN_HOLD)
             self._wait_until(min(release_at, deadline), opts)
             return True
         finally:

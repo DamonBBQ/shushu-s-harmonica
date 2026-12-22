@@ -73,6 +73,77 @@ class MiniWindowTest(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.005)
 
+    def test_studio_draft_and_song_preferences(self):
+        from PySide6.QtCore import QTimer
+        from ui.studio import Studio
+        w = self.window
+        observed = []
+
+        def edit():
+            studio = self.app.activeModalWidget()
+            if not isinstance(studio, Studio):
+                return
+            studio.optimize.click()
+            studio.speed.setValue(85)
+            studio.compare.click()
+            observed.append(studio.source.currentData())
+            studio.accept()
+
+        QTimer.singleShot(0, edit)
+        w.btn_studio.click()
+        self.assertEqual(observed, ['melody'])
+        self.assertEqual(w._arrangement.style, 'natural')
+        self.assertTrue(w._arrangement.repair)
+        self.assertEqual(w.slider_speed.value(), 85)
+        self.assertIsNone(w._player)
+        w.btn_next.click()
+        self.wait_for(w.btn_studio.isEnabled)
+        self.assertEqual(w._arrangement.style, 'score')
+        w.btn_previous.click()
+        self.wait_for(w.btn_studio.isEnabled)
+        self.assertEqual(w._arrangement.style, 'natural')
+        dialog = Studio(w, w._selected_path(), w._plan[0], w._arrangement, 85, 0, True)
+        dialog.style.setCurrentIndex(0)
+        dialog.reject()
+        self.assertEqual(w._arrangement.style, 'natural')
+
+    def test_local_audio_import_keeps_existing_file(self):
+        import numpy as np
+        import soundfile as sf
+        from PySide6.QtCore import QTimer
+        from ui.audio_import import AudioImport
+        window = self.window
+        audio = self.scores_dir / '试奏.wav'
+        sf.write(audio, .5*np.sin(2*np.pi*440*np.arange(44100)/44100), 44100)
+        existing = audio.with_name('试奏（转谱）.mid')
+        existing.write_bytes(b'preserved')
+        messages = []
+
+        def convert():
+            dialog = self.app.activeModalWidget()
+            if not isinstance(dialog, AudioImport):
+                return
+            dialog.mode.setCurrentIndex(dialog.mode.findData(False))
+            dialog.start.click()
+
+            def finish():
+                messages.append(dialog.status.text())
+                if dialog.save.isEnabled():
+                    dialog.save.click()
+                else:
+                    dialog.reject()
+
+            dialog.worker.finished.connect(finish)
+
+        QTimer.singleShot(0, convert)
+        window._import_scores([audio])
+        self.assertTrue(messages)
+        self.assertEqual(existing.read_bytes(), b'preserved')
+        self.assertEqual(window._selected_path().name, '试奏（转谱） 2.mid')
+        self.wait_for(lambda: window._plan and window._plan[0].midi_analysis)
+        self.assertEqual(window._plan[1][0].pitch, 69)
+        self.wait_for(lambda: not window._reading and not window._preprocess_queue.unfinished_tasks)
+
     @staticmethod
     def write_midi(path, variation=0):
         midi = mido.MidiFile(type=1, ticks_per_beat=1000)

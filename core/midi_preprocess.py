@@ -258,44 +258,7 @@ def preprocess_midi(
         if cached is not None:
             return cached
 
-    payload = _midi_payload(snapshot)
-    try:
-        midi = mido.MidiFile(file=io.BytesIO(payload))
-    except EOFError as exc:
-        raise ValueError('MIDI 文件不完整，请重新下载或导出') from exc
-    except (OSError, ValueError, IndexError) as exc:
-        raise ValueError(f'MIDI 数据无法解析，请检查文件格式：{exc}') from exc
-    if midi.type == 2:
-        raise ValueError('不支持 type 2（异步多轨）MIDI 文件')
-    if midi.type not in (0, 1):
-        raise ValueError(f'不支持 type {midi.type} 的 MIDI 文件，仅支持 type 0 和 type 1')
-    _smpte_parameters(midi.ticks_per_beat)
-
-    streams, tempo_events, track_end = _parse_streams(midi)
-    all_ticks = [track_end]
-    for stream in streams:
-        for note in stream.raw_notes:
-            all_ticks.append(note.start_tick)
-            if note.end_tick is not None:
-                all_ticks.append(note.end_tick)
-    times = _build_time_map(all_ticks, tempo_events, midi.ticks_per_beat)
-    length = times[track_end]
-    for stream in streams:
-        notes = []
-        for raw in stream.raw_notes:
-            start = times[raw.start_tick]
-            if raw.end_tick is None:
-                duration = min(0.5, max(0.0, length - start))
-                end_tick = None
-            else:
-                duration = max(0.0, times[raw.end_tick] - start)
-                end_tick = raw.end_tick
-            notes.append(MidiNoteEvent(
-                raw.pitch, start, duration, raw.velocity, raw.start_tick, end_tick,
-            ))
-        stream.notes = sorted(notes, key=lambda note: (note.start_tick, note.pitch))
-        length = max(length, max((note.start + note.duration for note in notes), default=0.0))
-
+    midi, streams, tempo_events, track_end, length = _decode(snapshot)
     candidates = tuple(sorted(
         (_score_candidate(stream, length) for stream in streams if stream.notes),
         key=lambda candidate: (-candidate.score, candidate.track, candidate.channel),
@@ -364,6 +327,59 @@ def preprocess_midi(
     if cache_path is not None:
         _write_cache(cache_path, result)
     return result
+
+
+def preview_midi(path: Path, expected_hash: str) -> list[MidiNoteEvent]:
+    """Mix the source parts before voice selection, excluding percussion."""
+    with path.open('rb') as source:
+        snapshot = source.read(_MAX_MIDI_BYTES + 1)
+    validate_midi_size(len(snapshot))
+    if hashlib.sha256(snapshot).hexdigest() != expected_hash:
+        raise ValueError('文件已变化，请刷新曲库后重试')
+    _, streams, *_ = _decode(snapshot)
+    return sorted((note for stream in streams for note in stream.notes), key=lambda n: n.start)
+
+
+def _decode(snapshot: bytes):
+    payload = _midi_payload(snapshot)
+    try:
+        midi = mido.MidiFile(file=io.BytesIO(payload))
+    except EOFError as exc:
+        raise ValueError('MIDI 文件不完整，请重新下载或导出') from exc
+    except (OSError, ValueError, IndexError) as exc:
+        raise ValueError(f'MIDI 数据无法解析，请检查文件格式：{exc}') from exc
+    if midi.type == 2:
+        raise ValueError('不支持 type 2（异步多轨）MIDI 文件')
+    if midi.type not in (0, 1):
+        raise ValueError(f'不支持 type {midi.type} 的 MIDI 文件，仅支持 type 0 和 type 1')
+    _smpte_parameters(midi.ticks_per_beat)
+
+    streams, tempo_events, track_end = _parse_streams(midi)
+    all_ticks = [track_end]
+    for stream in streams:
+        for note in stream.raw_notes:
+            all_ticks.append(note.start_tick)
+            if note.end_tick is not None:
+                all_ticks.append(note.end_tick)
+    times = _build_time_map(all_ticks, tempo_events, midi.ticks_per_beat)
+    length = times[track_end]
+    for stream in streams:
+        notes = []
+        for raw in stream.raw_notes:
+            start = times[raw.start_tick]
+            if raw.end_tick is None:
+                duration = min(0.5, max(0.0, length - start))
+                end_tick = None
+            else:
+                duration = max(0.0, times[raw.end_tick] - start)
+                end_tick = raw.end_tick
+            notes.append(MidiNoteEvent(
+                raw.pitch, start, duration, raw.velocity, raw.start_tick, end_tick,
+            ))
+        stream.notes = sorted(notes, key=lambda note: (note.start_tick, note.pitch))
+        length = max(length, max((note.start + note.duration for note in notes), default=0.0))
+
+    return midi, streams, tempo_events, track_end, length
 
 
 def _midi_payload(snapshot: bytes) -> bytes:

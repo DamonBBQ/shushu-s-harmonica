@@ -47,6 +47,19 @@ if errorlevel 1 (
 "%PYTHON_EXE%" %PYTHON_ARGS% -m pip install -r requirements.txt "pyinstaller>=6.2" >> "%BUILD_LOG%" 2>&1
 if errorlevel 1 goto :failed
 
+set "AI_ARGS=--exclude-module onnxruntime"
+if /i "%~1"=="--ai" goto :audio
+if /i not "%~2"=="--ai" goto :tests
+:audio
+set "STEP=preparing offline AI model"
+"%PYTHON_EXE%" %PYTHON_ARGS% -m pip install "onnxruntime==1.20.1" >> "%BUILD_LOG%" 2>&1
+if errorlevel 1 goto :failed
+"%PYTHON_EXE%" %PYTHON_ARGS% -m pip install --no-deps "basic-pitch==0.4.0" >> "%BUILD_LOG%" 2>&1
+if errorlevel 1 goto :failed
+"%PYTHON_EXE%" %PYTHON_ARGS% -m tools.stage_audio >> "%BUILD_LOG%" 2>&1
+if errorlevel 1 goto :failed
+set "AI_ARGS=--collect-binaries onnxruntime --add-data build/audio_model:core/model"
+:tests
 set "STEP=running regression tests"
 echo [2/4] Running regression tests...
 set "QT_QPA_PLATFORM=offscreen"
@@ -56,7 +69,7 @@ set "QT_QPA_PLATFORM="
 
 set "STEP=building the EXE with PyInstaller"
 echo [3/4] Building the EXE...
-"%PYTHON_EXE%" %PYTHON_ARGS% -m PyInstaller --noconfirm --clean --windowed --distpath build\packaged --name HarmonicaPlayer main.py >> "%BUILD_LOG%" 2>&1
+"%PYTHON_EXE%" %PYTHON_ARGS% -m PyInstaller --noconfirm --clean --windowed --distpath build\packaged --name HarmonicaPlayer %AI_ARGS% main.py >> "%BUILD_LOG%" 2>&1
 if errorlevel 1 goto :failed
 
 set "STEP=assembling the release package"

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import inf, isfinite
 from typing import Iterable
 
@@ -30,6 +30,11 @@ class PlayNote:
     key_index: int
     shift: int = 0
     sharp: bool = False
+    gap_ms: int = DEFAULT_GAP_MS
+
+    @property
+    def pitch(self) -> int:
+        return 60 + (0, 2, 4, 5, 7, 9, 11, 12)[self.key_index] + 12 * self.shift + int(self.sharp)
 
 
 @dataclass(frozen=True)
@@ -114,59 +119,164 @@ def to_action(pitch: int) -> tuple[int, int, bool]:
     return _NATURAL_KEY[pc], shift, False
 
 
-def build_play_notes(events: Iterable[ScoreEvent], transpose: int = 0,
-                     auto_fit: bool = True, *, speed: float = 1.0,
-                     octave_only: bool = False) -> tuple[list[PlayNote], int, int]:
+STYLES = {'score': '原谱', 'natural': '自然', 'lyric': '抒情', 'bright': '欢快', 'fast': '极速'}
+RANGES = {'original': '原调优先', 'smart': '智能移调', 'full': '完整演奏'}
+
+
+@dataclass(frozen=True)
+class Arrangement:
+    mode: str = 'original'
+    style: str = 'score'
+    repair: bool = False
+
+    def __post_init__(self):
+        if (self.mode not in RANGES or self.style not in STYLES
+                or type(self.repair) is not bool):
+            raise ValueError('无效的演奏设置')
+
+
+@dataclass
+class Performance:
+    notes: list[PlayNote]
+    applied: int
+    dense: list[float]
+    outside: list[float]
+    advanced: int = 0
+    folded: int = 0
+
+    @property
+    def lost(self):
+        return len(self.dense) + len(self.outside)
+
+
+def _select(candidates, next_start, required):
+    repairable = None
+    for candidate in candidates:
+        available = next_start - candidate.start
+        duration = min(candidate.duration, available)
+        if duration + 1e-9 >= required:
+            return candidate, duration
+        if (candidate.duration + 1e-9 < _SHORT_NOTE_THRESHOLD
+                and available + 1e-9 >= required
+                and (repairable is None or candidate.duration > repairable[0].duration)):
+            repairable = (candidate, min(required, available))
+    return repairable
+
+
+def _restore(groups, slots, speed):
+    """Keep existing attacks fixed. Reserve space before a softer grace note chain."""
+    previous = []
+    last = -inf
+    for slot in slots:
+        previous.append(last)
+        if slot:
+            last = slot[0].start
+    span = .060 * speed
+    count = 0
+    following = None
+    for i in reversed(range(len(slots))):
+        if slots[i]:
+            following = slots[i][0]
+            continue
+        event = groups[i][1][0]
+        if (not following or event.alternatives or event.velocity > following.velocity
+                or event.start >= following.start):
+            continue
+        start = following.start - span
+        if start < 0 or start - previous[i] < span - 1e-9:
+            continue
+        if 0 < event.start - start <= .024 * speed + 1e-9:
+            following = replace(event, start=start, duration=span)
+            slots[i] = (following, span)
+            count += 1
+    return count
+
+
+def _smart_shift(events, transpose):
+    # Prefer the original key when coverage ties. Weight sustained melody notes
+    # above ornaments only as a tie breaker.
+    counts, weights = Counter(), Counter()
+    for event, duration in events:
+        pitch = event.pitch + transpose
+        counts[pitch] += 1
+        weights[pitch] += min(duration, 1) * event.velocity
+
+    def quality(shift):
+        fits = [p for p in counts if RANGE_LOW <= p + shift <= RANGE_HIGH]
+        return (sum(counts[p] for p in fits), shift % 12 == 0,
+                sum(weights[p] for p in fits), -abs(shift))
+    return max(range(-30, 31), key=quality)
+
+
+def _articulate(notes, style, speed):
+    for i, note in enumerate(notes):
+        nxt = notes[i + 1] if i + 1 < len(notes) else None
+        interval = (nxt.start - note.start) / speed if nxt else inf
+        length = note.duration / speed
+        rest = interval - length
+        repeated = nxt and note.pitch == nxt.pitch
+        if style == 'lyric':
+            gap = 24 if repeated else 8
+            if not repeated and rest < .065:
+                length = interval
+        elif style == 'natural':
+            gap = 30 if repeated else (24 if rest > .12 else 12)
+            if not repeated and rest < .035:
+                length = interval
+        elif style == 'bright':
+            gap = 28 if repeated else 20
+            length -= min(.080, .16 * length)
+        else:  # Keep more room for short attacks at high speed.
+            gap = 10 if interval < .125 else 16
+        duration = min(interval, max((PREP_MS + MIN_HOLD_MS) / 1000, length))
+        notes[i] = replace(note, duration=duration * speed, gap_ms=gap)
+
+
+def plan_performance(events: Iterable[ScoreEvent], transpose: int = 0, auto_fit: bool = True,
+                     *, speed: float = 1.0, octave_only: bool = False,
+                     arrangement: Arrangement = Arrangement()) -> Performance:
     if not isfinite(speed) or speed <= 0:
         raise ValueError('播放速度必须为有限的正数')
-
     groups = []
     for event in events:
         candidates = (event, *event.alternatives)
         groups.append((min(candidate.start for candidate in candidates), candidates))
     groups.sort(key=lambda group: group[0])
     if not groups:
-        return [], 0, 0
-
-    min_span = (PREP_MS + MIN_HOLD_MS) / 1000.0
-    required_duration = min_span * speed
-    playable: list[tuple[ScoreEvent, float]] = []
-    for index, (_, candidates) in enumerate(groups):
-        next_start = groups[index + 1][0] if index + 1 < len(groups) else inf
-        repairable: tuple[ScoreEvent, float] | None = None
-        for candidate in candidates:
-            available = next_start - candidate.start
-            duration = min(candidate.duration, available)
-            if duration + 1e-9 >= required_duration:
-                playable.append((candidate, duration))
-                break
-            if (candidate.duration + 1e-9 < _SHORT_NOTE_THRESHOLD
-                    and available + 1e-9 >= required_duration
-                    and (repairable is None or candidate.duration > repairable[0].duration)):
-                repairable = (candidate, min(required_duration, available))
-        else:
-            if repairable is not None:
-                playable.append(repairable)
-
+        return Performance([], 0, [], [])
+    required = (PREP_MS + MIN_HOLD_MS) / 1000 * speed
+    slots = [_select(group, groups[i+1][0] if i+1 < len(groups) else inf, required)
+             for i, (_, group) in enumerate(groups)]
+    advanced = _restore(groups, slots, speed) if arrangement.repair else 0
+    playable = [slot for slot in slots if slot]
     applied = transpose
-    if octave_only:
-        source_pitches = (candidates[0].pitch + transpose for _, candidates in groups)
-        if auto_fit:
-            applied += fit_octave(source_pitches).shift
-        notes = []
-        for event, duration in playable:
-            pitch = event.pitch + applied
-            if not RANGE_LOW <= pitch <= RANGE_HIGH:
-                continue
-            key, shift, sharp = to_action(pitch)
-            notes.append(PlayNote(event.start, duration, key, shift, sharp))
-        return notes, applied, len(groups) - len(notes)
-
     if auto_fit:
-        applied += auto_transpose(event.pitch + transpose for event, _ in playable)
+        if arrangement.mode == 'smart':
+            applied += _smart_shift(playable, transpose)
+        elif octave_only or arrangement.mode == 'full':
+            applied += fit_octave(group[0].pitch + transpose for _, group in groups).shift
+        else:
+            applied += auto_transpose(e.pitch + transpose for e, _ in playable)
+    result = Performance([], applied, [g[0] for g, slot in zip(groups, slots) if not slot],
+                         [], advanced)
+    for i, (event, duration) in enumerate(playable):
+        pitch = event.pitch + applied
+        if not RANGE_LOW <= pitch <= RANGE_HIGH:
+            if arrangement.mode != 'full' and (octave_only or arrangement.mode == 'smart'):
+                result.outside.append(event.start)
+                continue
+            pitch = _fold(pitch)
+            result.folded += 1
+        if i + 1 < len(playable):
+            duration = min(duration, playable[i + 1][0].start - event.start)
+        result.notes.append(PlayNote(event.start, duration, *to_action(pitch)))
+    if arrangement.style != 'score':
+        _articulate(result.notes, arrangement.style, speed)
+    return result
 
-    notes = []
-    for event, duration in playable:
-        key, shift, sharp = to_action(_fold(event.pitch + applied))
-        notes.append(PlayNote(event.start, duration, key, shift, sharp))
-    return notes, applied, len(groups) - len(notes)
+
+def build_play_notes(events: Iterable[ScoreEvent], transpose: int = 0,
+                     auto_fit: bool = True, *, speed: float = 1.0,
+                     octave_only: bool = False) -> tuple[list[PlayNote], int, int]:
+    plan = plan_performance(events, transpose, auto_fit, speed=speed, octave_only=octave_only)
+    return plan.notes, plan.applied, plan.lost

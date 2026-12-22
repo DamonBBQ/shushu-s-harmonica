@@ -150,7 +150,7 @@ class Timeline(QProgressBar):
     def minimumSizeHint(self):
         return QSize(100, 44)
 
-    def set_score(self, notes, length: float, speed: float) -> None:
+    def set_score(self, notes, length: float, speed: float, plan=None) -> None:
         length = max(length, notes[-1].start + notes[-1].duration if notes else 0)
         self.duration = length / speed
         # QProgressBar takes a signed C++ int. Some long MIDI rests exceed that in ms.
@@ -158,7 +158,12 @@ class Timeline(QProgressBar):
         self.setValue(0)
         count = min(96, max(8, len(notes)))
         self.bins = [0] * count
+        self.markers = [[0, 0] for _ in range(count)]
         if length > 0:
+            if plan:
+                for kind, starts in enumerate((plan.dense, plan.outside)):
+                    for start in starts:
+                        self.markers[min(count - 1, max(0, int(start / length * count)))][kind] += 1
             for note in notes:
                 index = int(note.start / length * count)
                 self.bins[min(count - 1, max(0, index))] += 1
@@ -176,7 +181,9 @@ class Timeline(QProgressBar):
             duration = self.duration / len(self.bins)
             label = (f'{clock_text(index * duration)} – {clock_text((index + 1) * duration)}'
                      if duration >= 1 else f'{index * duration:.2f} – {(index + 1) * duration:.2f} 秒')
-            QToolTip.showText(event.globalPosition().toPoint(), f'{label} · {self.bins[index]} 音', self)
+            dense, outside = self.markers[index]
+            QToolTip.showText(event.globalPosition().toPoint(),
+                              f'{label} · {self.bins[index]} 音 · 过密 {dense} · 越界 {outside}', self)
         super().mouseMoveEvent(event)
 
     def paintEvent(self, event):
@@ -189,13 +196,23 @@ class Timeline(QProgressBar):
         step = width / len(self.bins)
         bar = min(12, step * .68)
         peak = max(1, max(self.bins))
+        chart_height = height - (18 if any(b for _, b in self.markers)
+                                 else 10 if any(a for a, _ in self.markers) else 0)
         for i, count in enumerate(self.bins):
             if not count:
                 continue
             middle = (i + .5) * step
-            h = max(2, count / peak * height)
+            h = max(2, count / peak * chart_height)
             p.setBrush(QColor(self.colors.secondary if middle <= elapsed else self.colors.accent))
             p.drawRoundedRect(QRectF(middle - bar / 2, height - h, bar, h), bar / 2, bar / 2)
+        for i, (dense, outside) in enumerate(self.markers):
+            x = (i + .5) * step
+            if dense:
+                p.setBrush(QColor(self.colors.danger))
+                p.drawEllipse(QPointF(x, 4), 3, 3)
+            if outside:
+                p.setBrush(QColor(self.colors.warning))
+                p.drawPolygon([QPointF(x-4, 16), QPointF(x, 9), QPointF(x+4, 16)])
         p.setBrush(QColor(self.colors.line))
         p.drawRoundedRect(QRectF(0, height + 4, width, 4), 2, 2)
         if elapsed > 0:

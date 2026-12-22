@@ -1,6 +1,6 @@
 # shushu-s-harmonica
 
-三角洲行动 PC 口琴自动演奏器 · `v1.7.0`
+三角洲行动 PC 口琴自动演奏器 · `v2.0.0`
 
 ## 主窗口
 
@@ -18,7 +18,7 @@
 
 ### Windows 打包版
 
-[下载 v1.7.0 Windows x64 完整包](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v1.7.0/HarmonicaPlayer-1.7.0-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/DamonBBQ/shushu-s-harmonica/releases/tag/v1.7.0)。无需安装 Python。
+[下载 v2.0.0 Windows x64 完整包](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v2.0.0/HarmonicaPlayer-2.0.0-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/DamonBBQ/shushu-s-harmonica/releases/tag/v2.0.0)。无需安装 Python。
 
 将程序解压到独立文件夹，使 `HarmonicaPlayer.exe` 和 `scores/` 位于同一目录。右键 EXE，选择「以管理员身份运行」。 [Windows 打包步骤](docs/DEVELOPMENT.md#打包为-exe)
 
@@ -54,6 +54,7 @@ python main.py
 
 ## 详细文档
 
+- [试听、演奏优化与音频转谱](docs/AUDIO.md) · A/B 对照、风格、丢音诊断和离线 AI。
 - [演奏与操作](docs/PLAYBACK.md) · 播放、热键、置顶浮窗与排查。
 - [曲库管理](docs/LIBRARY.md) · 新增、删除、Git/本地来源筛选、在线更新和曲谱版本。
 - [曲谱与演奏规则](docs/SCORE_FORMAT.md) · TXT、MIDI、键位、移调和时序。

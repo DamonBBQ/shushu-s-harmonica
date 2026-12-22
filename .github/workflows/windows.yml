@@ -32,7 +32,11 @@ jobs:
           architecture: x64
       - name: Run tests and package through the desktop entry point
         shell: cmd
-        run: call build_exe.bat --no-pause
+        run: call build_exe.bat --no-pause --ai
+      - name: Show packaging diagnostics on failure
+        if: failure()
+        shell: pwsh
+        run: Get-Content build_exe.log -Tail 100
       - name: Verify ZIP, version and frozen app startup
         shell: pwsh
         env:
@@ -46,6 +50,9 @@ jobs:
           if ((Get-FileHash $zip.FullName).Hash -ne (Get-Content "$($zip.FullName).sha256").Trim()) {
             throw 'ZIP checksum mismatch'
           }
+          $audio = Start-Process -FilePath dist/HarmonicaPlayer/HarmonicaPlayer.exe -ArgumentList '--audio-self-test' -PassThru
+          if (-not $audio.WaitForExit(60000)) { $audio.Kill(); throw 'Audio self-test timeout' }
+          if ($audio.ExitCode -ne 0) { throw "Audio self-test failed ($($audio.ExitCode))" }
           $process = Start-Process -FilePath dist/HarmonicaPlayer/HarmonicaPlayer.exe -PassThru
           if ($process.WaitForExit(5000)) { throw "Unexpected exit code $($process.ExitCode)" }
           $process.Kill()

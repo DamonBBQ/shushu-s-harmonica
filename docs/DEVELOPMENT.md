@@ -32,6 +32,8 @@
 
 ## 打包为 exe
 
+双击 BAT 生成基础包，含本地试听和快速转谱。在命令提示符运行 `build_exe.bat --ai` 会额外打包离线音高模型。正式发布流程使用 `build_exe.bat --no-pause --ai`。模型与许可说明随程序存放在 `_internal/core/model`。发布前会用打包后的 EXE 执行 `--audio-self-test`，验证两种转谱方式和合成采样，随后检查窗口启动。详见[音频使用说明](AUDIO.md)。
+
 在 Windows 上安装 64 位 Python，建议使用 3.12 和 Python 启动器。完整解压源码后，在解压目录双击 `build_exe.bat`。脚本优先使用 `.venv`，再尝试 `py` 启动器和 PATH 中的 Python。它会安装依赖、运行回归测试、用 PyInstaller 生成 EXE，然后按 `.git-scores.json` 整理内置曲库。
 
 打包过程写入源码目录中的 `build_exe.log`。失败后窗口会停在错误信息处，并显示失败阶段及日志路径。通过命令行自动打包时，可用 `build_exe.bat --no-pause` 跳过等待。
