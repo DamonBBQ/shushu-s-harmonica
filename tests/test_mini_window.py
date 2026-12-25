@@ -9,10 +9,14 @@ from unittest.mock import Mock, patch
 
 import mido
 
-from PySide6.QtCore import QPoint, QSettings, Qt
-from PySide6.QtGui import QColor, QPalette
-from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QListWidget, QMessageBox, QPushButton, QSlider
+from ui.qt import QPoint, QSettings, Qt
+from ui.qt import QColor, QPalette
+from ui.qt import QT5
+if QT5:
+    from PySide2.QtTest import QTest
+else:
+    from PySide6.QtTest import QTest
+from ui.qt import QApplication, QListWidget, QMessageBox, QPushButton, QSlider
 
 from core.app_updater import ApplicationRelease, ApplicationUpdater, PreparedUpdate
 from core.engine import PlaybackOptions
@@ -74,7 +78,7 @@ class MiniWindowTest(unittest.TestCase):
             time.sleep(0.005)
 
     def test_studio_draft_and_song_preferences(self):
-        from PySide6.QtCore import QTimer
+        from ui.qt import QTimer
         from ui.studio import Studio
         w = self.window
         observed = []
@@ -110,7 +114,7 @@ class MiniWindowTest(unittest.TestCase):
     def test_local_audio_import_keeps_existing_file(self):
         import numpy as np
         import soundfile as sf
-        from PySide6.QtCore import QTimer
+        from ui.qt import QTimer
         from ui.audio_import import AudioImport
         window = self.window
         audio = self.scores_dir / '试奏.wav'
@@ -482,9 +486,10 @@ class MiniWindowTest(unittest.TestCase):
         reopened.btn_mini.click()
         self.assertEqual(reopened.slider_mini_opacity.value(), 72)
         self.assertEqual(reopened._mini.pos(), position)
-        closed = QSignalSpy(reopened.closed)
+        closed = []
+        reopened.closed.connect(lambda: closed.append(True))
         self.close_window(reopened)
-        self.assertEqual(closed.count(), 1)
+        self.assertEqual(len(closed), 1)
 
     def test_song_speed_and_transpose_are_remembered_per_song(self):
         window = self.window
@@ -608,7 +613,7 @@ class MiniWindowTest(unittest.TestCase):
         window.list_scores.setCurrentItem(window.list_scores.item(4))
         self.wait_for(lambda: window._plan is not None and not window._score_loading)
 
-        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
             window.btn_delete.click()
 
         self.assertFalse(paths[0].exists())
@@ -863,11 +868,11 @@ class MiniWindowTest(unittest.TestCase):
         window._score_cache[cache_key] = (window._plan[0], None)
         window._source_hashes[path] = ((path.stat().st_size, path.stat().st_mtime_ns), '0' * 64)
 
-        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No):
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.No):
             window.btn_delete.click()
         self.assertTrue(path.exists())
 
-        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
             window.btn_delete.click()
 
         self.assertFalse(path.exists())
@@ -886,7 +891,7 @@ class MiniWindowTest(unittest.TestCase):
         window.list_scores.setCurrentRow(0)
         self.wait_for(lambda: window._plan is not None and not window._score_loading)
 
-        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes) as question:
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes) as question:
             window.btn_delete.click()
 
         self.assertFalse((self.scores_dir / 'a.txt').exists())
@@ -900,7 +905,7 @@ class MiniWindowTest(unittest.TestCase):
         path = self.scores_dir / 'c.txt'
 
         with (patch.object(Path, 'unlink', side_effect=PermissionError('locked')),
-              patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes),
+              patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes),
               patch.object(QMessageBox, 'warning') as warning):
             window.btn_delete.click()
 

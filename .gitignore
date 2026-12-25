@@ -14,3 +14,4 @@ build_exe.log
 # Score updater runtime files
 scores/.update-backups/
 scores/.update-*/
+.venv-x86/

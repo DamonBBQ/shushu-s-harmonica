@@ -7,14 +7,14 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (
+from ui.qt import QObject, Qt, QUrl, Signal, Slot
+from ui.qt import QDesktopServices
+from ui.qt import (
     QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QVBoxLayout,
 )
 
-from core.app_updater import ApplicationUpdater, PreparedUpdate
+from core.app_updater import WINDOWS_ARCH, ApplicationUpdater, PreparedUpdate
 from core.update_http import RELEASES, UpdateCancelled
 from core.update_service import UpdateReport, check_updates
 from core.updater import ScoreUpdater
@@ -256,7 +256,7 @@ class UpdateCenter(QDialog):
             self.app_status.setText('程序检查失败，请查看详情')
             details.append('程序检查失败  ·  ' + report.app_error)
         elif release:
-            self.app_status.setText(f'发现 v{release.version}   ·   Windows x64   ·   {_size(release.size)}')
+            self.app_status.setText(f'发现 v{release.version}   ·   Windows {WINDOWS_ARCH}   ·   {_size(release.size)}')
             details.append(f'v{release.version} 更新说明\n' + (release.notes or '此版本未附说明。'))
         else:
             self.app_status.setText('未发现更高的正式版本')

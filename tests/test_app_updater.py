@@ -22,6 +22,7 @@ from core.app_updater import (
     parse_version,
 )
 from core.update_http import UpdateCancelled
+from core.app_updater import WINDOWS_ARCH
 from core.version import __version__
 
 
@@ -56,7 +57,7 @@ class ApplicationUpdaterTests(unittest.TestCase):
         return ApplicationRelease(
             version=version,
             tag=f'v{version}',
-            asset_name=f'HarmonicaPlayer-{version}-windows-x64.zip',
+            asset_name=f'HarmonicaPlayer-{version}-windows-{WINDOWS_ARCH}.zip',
             download_url=(
                 'https://api.github.com/repos/DamonBBQ/shushu-s-harmonica/'
                 f'releases/assets/{1000 + int(version.split(".")[-1])}'),

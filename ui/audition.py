@@ -1,7 +1,8 @@
 """A short-buffer preview independent of the game input backend."""
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from ui.qt import QT5
+from ui.qt import QObject, QTimer, Signal
 
 from core.preview import Synth
 
@@ -28,12 +29,22 @@ class Audition(QObject):
     def play(self, events, speed, piano, position, duration):
         self.stop()
         try:
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
-            device = QMediaDevices.defaultAudioOutput()
+            if QT5:
+                from PySide2.QtMultimedia import QAudioDeviceInfo, QAudioFormat, QAudioOutput as QAudioSink
+                device = QAudioDeviceInfo.defaultOutputDevice()
+            else:
+                from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+                device = QMediaDevices.defaultAudioOutput()
             if device.isNull():
                 raise RuntimeError('未检测到可用的声音输出设备')
             fmt = QAudioFormat()
-            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            if QT5:
+                fmt.setCodec('audio/pcm')
+                fmt.setByteOrder(QAudioFormat.LittleEndian)
+                fmt.setSampleSize(16)
+                fmt.setSampleType(QAudioFormat.SignedInt)
+            else:
+                fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
             fmt.setChannelCount(2)
             fmt.setSampleRate(48000)
             if not device.isFormatSupported(fmt):
@@ -59,7 +70,8 @@ class Audition(QObject):
     def _pump(self):
         try:
             sink = self.sink
-            if sink.state().name == 'StoppedState':
+            state = str(sink.state()).split('.')[-1] if QT5 else sink.state().name
+            if state == 'StoppedState':
                 self.stop('音频设备已停止')
                 return
             self.position.emit(self.offset + sink.processedUSecs() / 1_000_000)
@@ -67,7 +79,7 @@ class Audition(QObject):
             if not self.pending:
                 left = self.end - self.synth.frame
                 if left <= 0:
-                    if sink.state().name == 'IdleState':
+                    if state == 'IdleState':
                         self.position.emit(self.end / self.rate)
                         self.stop()
                     return

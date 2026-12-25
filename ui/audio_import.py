@@ -4,8 +4,8 @@ import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout
+from ui.qt import Qt, QThread, Signal
+from ui.qt import QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout
 
 from core import neural, separation
 from ui.widgets import CheckBox, ComboBox

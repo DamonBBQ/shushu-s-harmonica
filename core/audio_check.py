@@ -6,7 +6,11 @@ from tempfile import TemporaryDirectory
 def check():
     import numpy as np
     import soundfile as sf
-    from PySide6.QtMultimedia import QAudioFormat
+    from ui.qt import QT5
+    if QT5:
+        from PySide2.QtMultimedia import QAudioFormat
+    else:
+        from PySide6.QtMultimedia import QAudioFormat
 
     from .preview import Synth
     from .transcribe import transcribe

@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from string import Template
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPalette
+from ui.qt import QT5
+from ui.qt import Qt
+from ui.qt import QColor, QGuiApplication, QPalette
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,16 @@ DARK = Colors(
 
 def resolve_theme(mode: str) -> Colors:
     if mode == 'system':
-        dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+        if QT5:
+            import winreg
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                    r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as key:
+                    dark = not winreg.QueryValueEx(key, 'AppsUseLightTheme')[0]
+            except OSError:
+                dark = False
+        else:
+            dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
         return DARK if dark else LIGHT
     return DARK if mode == 'dark' else LIGHT
 

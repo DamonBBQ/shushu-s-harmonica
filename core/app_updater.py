@@ -25,6 +25,7 @@ from core.update_http import (
 from core.updater import SCORE_MANIFEST_NAME, ScoreUpdater
 from core.version import __version__
 
+WINDOWS_ARCH = 'x86' if sys.maxsize == 2**31 - 1 else 'x64'
 _RELEASE_URL = f'{API}/releases/latest'
 _MAX_METADATA_BYTES = 1024 * 1024
 _MAX_PACKAGE_BYTES = 512 * 1024 * 1024
@@ -156,7 +157,7 @@ class ApplicationUpdater:
         if not isinstance(assets, list):
             raise UpdateError('GitHub 发布版本缺少文件清单')
         version = '.'.join(str(part) for part in remote_version)
-        asset_name = f'HarmonicaPlayer-{version}-windows-x64.zip'
+        asset_name = f'HarmonicaPlayer-{version}-windows-{WINDOWS_ARCH}.zip'
         package = _asset(assets, asset_name)
         if package is None:
             raise UpdateError(f'已发布 v{version}，但 Windows 更新包尚未就绪')

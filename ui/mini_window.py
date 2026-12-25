@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QCloseEvent, QGuiApplication, QHideEvent, QMouseEvent, QScreen
-from PySide6.QtWidgets import (
+from ui.qt import global_pos
+from ui.qt import QPoint, QSignalBlocker, Qt, Signal
+from ui.qt import QBrush, QColor, QCloseEvent, QGuiApplication, QHideEvent, QMouseEvent, QScreen
+from ui.qt import (
     QAbstractItemView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QProgressBar, QPushButton,
     QSlider, QVBoxLayout, QWidget,
 )
@@ -298,14 +299,14 @@ class MiniWindow(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.pos()
+            self._drag_offset = global_pos(event) - self.pos()
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
-            anchor = event.globalPosition().toPoint()
+            anchor = global_pos(event)
             screen = QGuiApplication.screenAt(anchor) or self.screen()
             if screen is not None:
                 self._move_onto_screen(anchor - self._drag_offset, screen)

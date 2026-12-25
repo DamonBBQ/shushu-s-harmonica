@@ -12,10 +12,10 @@ from tools.copy_bundled_scores import copy_bundled_scores
 from tools.publish_release import RELEASE_NAME, sha256_of
 
 
-def package_windows_build(project: Path, version: str = __version__, *, from_build: bool = False) -> Path:
-    dist = project / 'dist'
+def package_windows_build(project: Path, version: str = __version__, *, from_build: bool = False, x86: bool = False) -> Path:
+    dist = project / ('dist-x86' if x86 else 'dist')
     installed = dist / 'HarmonicaPlayer'
-    app = project / 'build/packaged/HarmonicaPlayer' if from_build else installed
+    app = project / 'build' / ('packaged-x86' if x86 else 'packaged') / 'HarmonicaPlayer' if from_build else installed
     runtime = app / '_internal'
     if not (app / 'HarmonicaPlayer.exe').is_file() or not runtime.is_dir():
         raise ValueError('PyInstaller 输出缺少 HarmonicaPlayer.exe 或 _internal')
@@ -25,6 +25,8 @@ def package_windows_build(project: Path, version: str = __version__, *, from_bui
 
     dist.mkdir(exist_ok=True)
     archive_path = dist / RELEASE_NAME.format(version=version)
+    if x86:
+        archive_path = archive_path.with_name(archive_path.name.replace('-x64.zip', '-x86.zip'))
     checksum_path = archive_path.with_suffix('.zip.sha256')
     with TemporaryDirectory(dir=dist) as temporary:
         staging = Path(temporary)
@@ -67,9 +69,10 @@ def package_windows_build(project: Path, version: str = __version__, *, from_bui
 if __name__ == '__main__':
     parser = ArgumentParser(description='整理 Windows 程序、内置曲库和发布包')
     parser.add_argument('--from-build', action='store_true', help='使用 build/packaged 中的新构建')
+    parser.add_argument('--x86', action='store_true')
     args = parser.parse_args()
     try:
-        archive = package_windows_build(Path.cwd(), from_build=args.from_build)
+        archive = package_windows_build(Path.cwd(), from_build=args.from_build, x86=args.x86)
     except (OSError, ValueError, UpdateError) as exc:
         raise SystemExit(f'生成发布包失败（{exc}）') from exc
     print(f'发布包 {archive}')

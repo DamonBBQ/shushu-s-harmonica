@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import (
+from ui.qt import mouse_pos, global_pos
+from ui.qt import QPointF, QRectF, QSize, Qt
+from ui.qt import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from ui.qt import (
     QCheckBox, QComboBox, QLabel, QProgressBar, QSizePolicy, QStyle, QStyleOptionButton, QToolTip,
 )
 
@@ -177,12 +178,12 @@ class Timeline(QProgressBar):
 
     def mouseMoveEvent(self, event):
         if self.duration:
-            index = max(0, min(len(self.bins) - 1, int(event.position().x() / self.width() * len(self.bins))))
+            index = max(0, min(len(self.bins) - 1, int(mouse_pos(event).x() / self.width() * len(self.bins))))
             duration = self.duration / len(self.bins)
             label = (f'{clock_text(index * duration)} – {clock_text((index + 1) * duration)}'
                      if duration >= 1 else f'{index * duration:.2f} – {(index + 1) * duration:.2f} 秒')
             dense, outside = self.markers[index]
-            QToolTip.showText(event.globalPosition().toPoint(),
+            QToolTip.showText(global_pos(event),
                               f'{label} · {self.bins[index]} 音 · 过密 {dense} · 越界 {outside}', self)
         super().mouseMoveEvent(event)
 

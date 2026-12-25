@@ -1,0 +1,58 @@
+name: Windows x86
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/windows-x86, main]
+    paths:
+      - '.github/workflows/windows-x86.yml'
+      - 'build_x86.bat'
+      - 'requirements-x86.txt'
+      - 'main.py'
+      - 'core/**'
+      - 'ui/**'
+      - 'tools/**'
+      - 'tests/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+          architecture: x86
+      - name: Build x86
+        shell: cmd
+        run: call build_x86.bat --ci
+      - name: Check PE32 architecture, audio and UI startup
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $exe = 'dist-x86/HarmonicaPlayer/HarmonicaPlayer.exe'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ([BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x14c -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x10b) { throw 'Expected Intel PE32' }
+          $zip = Get-Item dist-x86/*-windows-x86.zip
+          if ((Get-FileHash $zip.FullName).Hash -ne (Get-Content "$($zip.FullName).sha256").Trim()) { throw 'Invalid checksum' }
+          $check = Start-Process $exe -ArgumentList '--audio-self-test' -PassThru
+          if (-not $check.WaitForExit(60000)) { $check.Kill(); throw 'Audio timeout' }
+          if ($check.ExitCode -ne 0) { throw 'Audio check failed' }
+          $app = Start-Process $exe -PassThru
+          if ($app.WaitForExit(5000)) { throw 'Startup failed' }
+          $app.Kill()
+      - uses: actions/upload-artifact@v6
+        with:
+          name: HarmonicaPlayer-windows-x86
+          path: |
+            dist-x86/*.zip
+            dist-x86/*.zip.sha256
+          compression-level: 0
+          if-no-files-found: error

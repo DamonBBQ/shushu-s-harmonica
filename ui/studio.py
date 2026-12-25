@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QSignalBlocker, QRunnable, QObject, QThreadPool, Signal
-from PySide6.QtWidgets import (
+from ui.qt import Qt, QSignalBlocker, QRunnable, QObject, QThreadPool, Signal
+from ui.qt import (
     QDialog, QHBoxLayout, QLabel, QPushButton, QSlider, QSpinBox, QVBoxLayout,
 )
 

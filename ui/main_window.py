@@ -12,7 +12,8 @@ from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import (
+from ui.qt import QT5, mouse_pos, qt_exec
+from ui.qt import (
     QEvent,
     QModelIndex,
     QObject,
@@ -26,7 +27,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import (
+from ui.qt import (
     QColor,
     QCursor,
     QKeySequence,
@@ -35,7 +36,7 @@ from PySide6.QtGui import (
     QPen,
     QShortcut,
 )
-from PySide6.QtWidgets import (
+from ui.qt import (
     QAbstractItemView,
     QApplication,
     QComboBox,
@@ -148,7 +149,7 @@ class _ScoreList(QListWidget):
     """Keep group actions independent from the currently selected song."""
 
     def mousePressEvent(self, event):
-        item = self.itemAt(event.position().toPoint())
+        item = self.itemAt(mouse_pos(event))
         if item and item.data(_SCORE_GROUP_ROLE) is not None:
             event.accept()
             if event.button() == Qt.LeftButton:
@@ -239,7 +240,7 @@ class _ScoreListDelegate(QStyledItemDelegate):
                 and index.data(_SCORE_GROUP_ROLE) is None
                 and index.data(Qt.UserRole)
                 and self._heart_rect(option).contains(
-                    event.position().toPoint() if hasattr(event, 'position') else event.pos())):
+                    mouse_pos(event))):
             self.favoriteToggled.emit(str(index.data(Qt.UserRole)))
             return True
         return super().editorEvent(event, model, option, index)
@@ -322,7 +323,8 @@ class MainWindow(QMainWindow):
         self._updates.restarting.connect(self._restart_for_update)
         QTimer.singleShot(1500, self._startup_update)
         self.combo_theme.currentIndexChanged.connect(self._theme_changed)
-        QApplication.styleHints().colorSchemeChanged.connect(self._system_theme_changed)
+        if not QT5:
+            QApplication.styleHints().colorSchemeChanged.connect(self._system_theme_changed)
         self._apply_theme()
         self.setAcceptDrops(True)
         self._refresh_scores()
@@ -1558,7 +1560,7 @@ class MainWindow(QMainWindow):
         dialog = Studio(self, path, score, self._arrangement, self.slider_speed.value(),
                         self.spin_transpose.value(), self.chk_auto_fit.isChecked())
         try:
-            if (dialog.exec() == QDialog.Accepted and self._selected_path() == path
+            if (qt_exec(dialog) == QDialog.Accepted and self._selected_path() == path
                     and self._plan and self._plan[0] is score):
                 self._arrangement = dialog.arrangement
                 with QSignalBlocker(self.slider_speed):
@@ -1637,7 +1639,7 @@ class MainWindow(QMainWindow):
             MidiPreprocessOptions(mode='legacy', short_note_strategy=strategy.currentData()), '', dialog,
         ))
         close_button.clicked.connect(dialog.reject)
-        dialog.exec()
+        qt_exec(dialog)
 
     def _apply_midi_options(self, options: MidiPreprocessOptions, track_name: str = '', dialog=None):
         analysis = self._current_midi_analysis()
@@ -1818,7 +1820,7 @@ class MainWindow(QMainWindow):
         export_button.clicked.connect(export_selected)
         close_button.clicked.connect(dialog.reject)
         update_preview()
-        dialog.exec()
+        qt_exec(dialog)
 
     def _run_midi_export(self, source, destination, analysis, octave_shift):
         try:
@@ -1876,7 +1878,7 @@ class MainWindow(QMainWindow):
         delete_action.setEnabled(self._item_path(item) is not None and self.btn_delete.isEnabled())
         menu.addSeparator()
         refresh_action = menu.addAction('刷新曲库')
-        chosen = menu.exec(self.list_scores.viewport().mapToGlobal(position))
+        chosen = qt_exec(menu, self.list_scores.viewport().mapToGlobal(position))
         menu.deleteLater()
         if chosen == favorite:
             self._favorite_current()
@@ -1905,10 +1907,10 @@ class MainWindow(QMainWindow):
             self,
             '删除曲目',
             f'确定删除《{path.stem}》吗？\n\n{warning}\n此操作无法撤销。\n\n文件：\n{path}',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
         )
-        if answer != QMessageBox.StandardButton.Yes:
+        if answer != QMessageBox.Yes:
             return
         try:
             if path.parent.resolve() != SCORES_DIR.resolve() or not path.is_file():
@@ -1943,7 +1945,7 @@ class MainWindow(QMainWindow):
     def _convert_audio(self, path: Path):
         dialog = AudioImport(self, path)
         try:
-            if dialog.exec() != QDialog.Accepted or self._closing:
+            if qt_exec(dialog) != QDialog.Accepted or self._closing:
                 return
             with TemporaryDirectory() as tmp:
                 name = path.stem[:120] + '（转谱）'
