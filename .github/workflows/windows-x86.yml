@@ -77,9 +77,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python3 -c 'from core.version import __version__; print(__version__)')
-          test "$GITHUB_REF_NAME" = "x86-v$version"
+          test "${GITHUB_REF_NAME%%-r*}" = "x86-v$version"
           archive="dist-x86/HarmonicaPlayer-$version-windows-x86.zip"
           test "$(unzip -p "$archive" HarmonicaPlayer/app-version.txt | tr -d '\r\n')" = "$version"
-          echo "$(cat "$archive.sha256")  $archive" | sha256sum -c -
+          digest=$(tr -d '\r\n' < "$archive.sha256")
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
           gh release view "v$version" --repo "$GITHUB_REPOSITORY"
           gh release upload "v$version" "$archive" "$archive.sha256" --repo "$GITHUB_REPOSITORY"
