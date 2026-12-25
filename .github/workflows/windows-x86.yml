@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [codex/windows-x86, main]
+    tags: ['x86-v*.*.*']
     paths:
       - '.github/workflows/windows-x86.yml'
       - 'build_x86.bat'
@@ -37,7 +38,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           $exe = 'dist-x86/HarmonicaPlayer/HarmonicaPlayer.exe'
-          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
           $pe = [BitConverter]::ToInt32($bytes,60)
           if ([BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x14c -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x10b) { throw 'Expected Intel PE32' }
           $zip = Get-Item dist-x86/*-windows-x86.zip
@@ -56,3 +57,29 @@ jobs:
             dist-x86/*.zip.sha256
           compression-level: 0
           if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/x86-v') && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: HarmonicaPlayer-windows-x86
+          path: dist-x86
+      - name: Append verified x86 assets without replacing existing downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'from core.version import __version__; print(__version__)')
+          test "$GITHUB_REF_NAME" = "x86-v$version"
+          archive="dist-x86/HarmonicaPlayer-$version-windows-x86.zip"
+          test "$(unzip -p "$archive" HarmonicaPlayer/app-version.txt | tr -d '\r\n')" = "$version"
+          echo "$(cat "$archive.sha256")  $archive" | sha256sum -c -
+          gh release view "v$version" --repo "$GITHUB_REPOSITORY"
+          gh release upload "v$version" "$archive" "$archive.sha256" --repo "$GITHUB_REPOSITORY"

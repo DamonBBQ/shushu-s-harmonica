@@ -18,9 +18,9 @@
 
 ### Windows 打包版
 
-[下载 v2.0.0 Windows x64 完整包](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v2.0.0/HarmonicaPlayer-2.0.0-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/DamonBBQ/shushu-s-harmonica/releases/tag/v2.0.0)。无需安装 Python。
+[下载 v2.0.0 Windows 32 位（x86）](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v2.0.0/HarmonicaPlayer-2.0.0-windows-x86.zip) · [下载 v2.0.0 Windows x64 完整包](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v2.0.0/HarmonicaPlayer-2.0.0-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/DamonBBQ/shushu-s-harmonica/releases/tag/v2.0.0)。无需安装 Python。
 
-将程序解压到独立文件夹，使 `HarmonicaPlayer.exe` 和 `scores/` 位于同一目录。右键 EXE，选择「以管理员身份运行」。 [Windows 打包步骤](docs/DEVELOPMENT.md#打包为-exe)
+请按 Windows 系统类型选包，两种版本分目录安装。将程序解压到独立文件夹，使 `HarmonicaPlayer.exe` 和 `scores/` 位于同一目录。右键 EXE，选择「以管理员身份运行」。 [Windows 打包步骤](docs/DEVELOPMENT.md#打包为-exe)
 
 ### Windows 源码运行
 

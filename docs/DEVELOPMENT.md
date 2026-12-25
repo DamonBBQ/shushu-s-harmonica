@@ -30,6 +30,12 @@
 └── build_exe.bat            # Windows 打包脚本
 ```
 
+## Windows 32 位（x86）
+
+在当前主分支安装 Python 3.10 的 Windows 32 位版本与 Python 启动器，再双击 `build_x86.bat`。脚本使用独立的 `.venv-x86`、PySide2 和 Qt 5.15，输出到 `dist-x86`。64 位仍使用 `build_exe.bat`。两个目录请勿混用。自动更新只接受和当前进程架构相同的包。
+
+发布时先确认同版本的常规 Release 已存在，再推送 `x86-v版本号` 标签。32 位流程验证 PE32 架构、校验值、音频和启动后，向已有 Release 追加 x86 ZIP 与 SHA-256。不会替换原有包。
+
 ## 打包为 exe
 
 双击 BAT 生成基础包，含本地试听和快速转谱。在命令提示符运行 `build_exe.bat --ai` 会额外打包离线音高模型。正式发布流程使用 `build_exe.bat --no-pause --ai`。模型与许可说明随程序存放在 `_internal/core/model`。发布前会用打包后的 EXE 执行 `--audio-self-test`，验证两种转谱方式和合成采样，随后检查窗口启动。详见[音频使用说明](AUDIO.md)。
