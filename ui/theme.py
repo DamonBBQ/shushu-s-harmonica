@@ -80,7 +80,10 @@ def palette(colors: Colors) -> QPalette:
 
 
 def stylesheet(colors: Colors) -> str:
-    return _STYLE.substitute(vars(colors))
+    css = _STYLE.substitute(vars(colors))
+    if QT5:
+        css = css.replace(f'QLineEdit {{ placeholder-text-color: {colors.secondary}; }}', '')
+    return css
 
 
 _STYLE = Template("""

@@ -757,6 +757,9 @@ class MainWindow(QMainWindow):
         self._colors = colors = resolve_theme(self.combo_theme.currentData())
         self.setPalette(palette(colors))
         self.setStyleSheet(stylesheet(colors))
+        if QT5:
+            self.edit_score_search.ensurePolished()
+            self.edit_score_search.setPalette(palette(colors))
         self._score_delegate.colors = colors
         self.list_scores.viewport().update()
         self.track_progress.colors = colors
@@ -1536,7 +1539,7 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
                 if column in (0, 1, 4, 5, 6, 7, 8):
-                    item.setTextAlignment(Qt.AlignCenter)
+                    item.setTextAlignment(int(Qt.AlignCenter) if QT5 else Qt.AlignCenter)
                 table.setItem(row, column, item)
             if analysis.selected is not None and (
                 candidate.track == analysis.selected.track and candidate.channel == analysis.selected.channel

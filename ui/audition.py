@@ -30,7 +30,8 @@ class Audition(QObject):
         self.stop()
         try:
             if QT5:
-                from PySide2.QtMultimedia import QAudioDeviceInfo, QAudioFormat, QAudioOutput as QAudioSink
+                from PySide2.QtMultimedia import QAudio, QAudioDeviceInfo, QAudioFormat, QAudioOutput as QAudioSink
+                self.idle, self.stopped_state = QAudio.IdleState, QAudio.StoppedState
                 device = QAudioDeviceInfo.defaultOutputDevice()
             else:
                 from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
@@ -70,8 +71,8 @@ class Audition(QObject):
     def _pump(self):
         try:
             sink = self.sink
-            state = str(sink.state()).split('.')[-1] if QT5 else sink.state().name
-            if state == 'StoppedState':
+            state = sink.state() if QT5 else sink.state().name
+            if state == (self.stopped_state if QT5 else 'StoppedState'):
                 self.stop('音频设备已停止')
                 return
             self.position.emit(self.offset + sink.processedUSecs() / 1_000_000)
@@ -79,7 +80,7 @@ class Audition(QObject):
             if not self.pending:
                 left = self.end - self.synth.frame
                 if left <= 0:
-                    if state == 'IdleState':
+                    if state == (self.idle if QT5 else 'IdleState'):
                         self.position.emit(self.end / self.rate)
                         self.stop()
                     return

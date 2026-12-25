@@ -1117,7 +1117,7 @@ class MiniWindowTest(unittest.TestCase):
         self.wait_for(lambda: self.window._plan is not None
                       and self.window._plan[0].midi_analysis is not None)
 
-        with patch.object(main_window.QDialog, 'exec', return_value=0):
+        with patch.object(main_window, 'qt_exec', return_value=0):
             self.window._open_midi_voices()
         dialog = self.window.findChild(main_window.QDialog, 'midiVoicesDialog')
         self.assertIsNotNone(dialog)
@@ -1131,7 +1131,7 @@ class MiniWindowTest(unittest.TestCase):
         dialog.deleteLater()
         self.app.processEvents()
 
-        with patch.object(main_window.QDialog, 'exec', return_value=0):
+        with patch.object(main_window, 'qt_exec', return_value=0):
             self.window._open_midi_voices()
         dialog = self.window.findChild(main_window.QDialog, 'midiVoicesDialog')
         dialog.findChild(QPushButton, 'midiAuto').click()
@@ -1176,7 +1176,7 @@ class MiniWindowTest(unittest.TestCase):
         self.wait_for(lambda: self.window._plan is not None
                       and self.window._plan[0].midi_analysis is not None)
 
-        with patch.object(main_window.QDialog, 'exec', return_value=0):
+        with patch.object(main_window, 'qt_exec', return_value=0):
             self.window._open_midi_adapt()
         dialog = self.window.findChild(main_window.QDialog, 'midiAdaptDialog')
         self.assertIsNotNone(dialog)
@@ -1212,7 +1212,7 @@ class MiniWindowTest(unittest.TestCase):
         self.wait_for(lambda: self.window._plan is not None
                       and self.window._plan[0].midi_analysis is not None)
 
-        with (patch.object(main_window.QDialog, 'exec', return_value=0),
+        with (patch.object(main_window, 'qt_exec', return_value=0),
               patch.object(main_window.QFileDialog, 'getSaveFileName', return_value=(str(destination), '')),
               patch.object(main_window.QMessageBox, 'information')):
             self.window._open_midi_adapt()

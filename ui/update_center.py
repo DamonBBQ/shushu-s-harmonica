@@ -160,7 +160,7 @@ class UpdateCenter(QDialog):
 
     def _show_time(self):
         last = self._last_check()
-        self.checked_at.setText(time.strftime('上次成功检查  %m-%d %H:%M', time.localtime(last))
+        self.checked_at.setText('上次成功检查  ' + time.strftime('%m-%d %H:%M', time.localtime(last))
                                 if 0 < last <= time.time() else '尚未完成检查')
 
     def startup_check(self):

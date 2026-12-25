@@ -115,6 +115,15 @@ class ApplicationUpdaterTests(unittest.TestCase):
             self.assertEqual(self.updater.check_for_update('1.0.0'), release)
         self.assertEqual(reader.call_args_list[1].kwargs['accept'], 'application/octet-stream')
 
+    def test_update_never_selects_a_different_architecture(self):
+        release = self.release()
+        other = 'x86' if WINDOWS_ARCH == 'x64' else 'x64'
+        metadata = json.dumps(self.metadata(release)).replace('-windows-' + WINDOWS_ARCH, '-windows-' + other)
+        with patch('core.app_updater._read_url', return_value=metadata.encode()) as reader:
+            with self.assertRaisesRegex(UpdateError, '尚未就绪'):
+                self.updater.check_for_update('1.0.0')
+            self.assertEqual(reader.call_count, 1)
+
     def test_check_returns_none_without_a_release(self):
         error = HTTPError('https://github.com', 404, 'Not Found', {}, BytesIO())
         self.addCleanup(error.close)
