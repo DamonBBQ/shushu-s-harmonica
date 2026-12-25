@@ -32,6 +32,14 @@ UPDATES_ENABLED = not (COMMERCIAL_EDITION and getattr(sys, 'frozen', False))
 
 CODE_PREFIX = 'DH1'
 CARD_PREFIX = 'DHK1'
+# 在线激活服务器地址（部署后填入；可用环境变量 DH_ACTIVATION_URL 覆盖用于本地调试）
+ACTIVATION_URL = os.environ.get(
+    'DH_ACTIVATION_URL',
+    'https://harmonica-license.app.workbuddy.host/?sharecode=5OFGQKCN6I',
+).rstrip('/')
+# 已配置在线服务器时，通用卡密必须经服务器绑定，禁止本地离线激活绕过一机一码
+ONLINE_REQUIRED = bool(ACTIVATION_URL) and os.environ.get('DH_ALLOW_OFFLINE_CARD') != '1'
+OFFLINE_GRACE_DAYS = 30
 MACHINE_RE = re.compile(r'^[0-9A-F]{4}(?:-[0-9A-F]{4}){3}$')
 # EMSA-PKCS1-v1_5 DigestInfo 前缀 (SHA-256)
 _DIGEST_INFO_PREFIX = bytes.fromhex('3031300d060960864801650304020105000420')
@@ -41,6 +49,7 @@ _NO_WINDOW = 0x08000000
 _APP_DIR = 'DeltaHarmonica'
 _LICENSE_FILE = 'license.key'
 _LAST_SEEN_FILE = 'last-seen.txt'
+_LAST_ONLINE_FILE = 'last-online.txt'
 
 
 class LicenseError(Exception):
@@ -70,7 +79,10 @@ def _b64url_encode(data: bytes) -> str:
 def _b64url_decode(text: str) -> bytes:
     if not re.fullmatch(r'[A-Za-z0-9_-]+', text):
         raise LicenseError('激活码格式不正确')
-    return base64.urlsafe_b64decode(text + '=' * (-len(text) % 4))
+    raw = base64.urlsafe_b64decode(text + '=' * (-len(text) % 4))
+    if base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii') != text:
+        raise LicenseError('激活码格式不正确')
+    return raw
 
 
 def _digest_info(plain: bytes) -> bytes:
@@ -265,6 +277,8 @@ def save_license(code: str, *, machine: str | None = None) -> License:
     code = code.strip()
     current = (machine or get_machine_code()).upper()
     if code.startswith(CARD_PREFIX + '.'):
+        if ONLINE_REQUIRED:
+            raise LicenseError('卡密必须通过在线激活服务器验证，请检查网络后重试')
         card = verify_card(code)
         binding = '\n'.join((code, current, _card_binding_digest(code, current))) + '\n'
         lic = License(machine=current, expires=card.expires, buyer=card.buyer,

@@ -13,11 +13,20 @@ from ui.qt import (
     Qt,
 )
 
-from core.license import License, LicenseError, get_machine_code, load_license, save_license
+from core.license import (
+    CARD_PREFIX,
+    ONLINE_REQUIRED,
+    License,
+    LicenseError,
+    get_machine_code,
+    load_license,
+    save_license,
+)
+from core.online_license import activate_online
 
 
 class ActivationDialog(QDialog):
-    def __init__(self, machine: str):
+    def __init__(self, machine: str, reason: str = ''):
         super().__init__()
         self.setWindowTitle('口琴自动演奏器 · 商业版激活')
         self.setMinimumWidth(560)
@@ -33,7 +42,8 @@ class ActivationDialog(QDialog):
 
         intro = QLabel(
             '本软件为单机授权：激活后与本机硬件绑定，一份授权仅限一台电脑使用。\n'
-            '输入卖家提供的卡密即可自动绑定本机，无需发送机器码；将程序文件夹转发给他人，对方电脑上无法运行。'
+            '输入卖家提供的卡密即可自动联网绑定本机，无需发送机器码；'
+            '同一卡密在另一台电脑激活会被拒绝，转发程序文件夹也无法运行。'
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -58,7 +68,7 @@ class ActivationDialog(QDialog):
         self.code_edit.setFixedHeight(90)
         layout.addWidget(self.code_edit)
 
-        self.status = QLabel('')
+        self.status = QLabel(reason)
         self.status.setStyleSheet('color: #c62828;')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -87,14 +97,21 @@ class ActivationDialog(QDialog):
             self.status.setStyleSheet('color: #c62828;')
             self.status.setText('请输入激活码')
             return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
         try:
-            self._license = save_license(code)
+            if ONLINE_REQUIRED and code.startswith(CARD_PREFIX + '.'):
+                self._license = activate_online(code)
+            else:
+                self._license = save_license(code)
         except LicenseError as exc:
             self._status_error(str(exc))
             return
         except OSError as exc:
             self._status_error(f'无法保存授权文件：{exc}')
             return
+        finally:
+            QApplication.restoreOverrideCursor()
         QMessageBox.information(
             self,
             '激活成功',
@@ -111,16 +128,16 @@ class ActivationDialog(QDialog):
         return self._license
 
 
-def activate_dialog() -> License | None:
+def activate_dialog(reason: str = '') -> License | None:
     try:
         machine = get_machine_code()
     except LicenseError as exc:
         QMessageBox.critical(None, '无法启动', str(exc))
         return None
     existing = load_license(machine=machine)
-    if existing is not None:
+    if existing is not None and not reason:
         return existing
-    dialog = ActivationDialog(machine)
+    dialog = ActivationDialog(machine, reason)
     if dialog.exec() != QDialog.Accepted:
         return None
     return dialog.license()

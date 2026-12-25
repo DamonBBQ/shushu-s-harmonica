@@ -52,7 +52,9 @@ class LicenseTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('DH_RUN_LICENSE_TESTS') == '1', '卖家私钥未配置时跳过')
     def test_tampered_code_rejected(self):
         code = self._issue(self.machine_a)
-        tampered = code[:-1] + ('A' if code[-1] != 'A' else 'B')
+        segments = code.split('.')
+        segments[1] = ('A' if segments[1][0] != 'A' else 'B') + segments[1][1:]
+        tampered = '.'.join(segments)
         with self.assertRaises(lic.LicenseError):
             lic.verify_code(tampered, machine=self.machine_a, today=date(2027, 1, 1))
         with self.assertRaises(lic.LicenseError):
@@ -113,7 +115,8 @@ class LicenseTests(unittest.TestCase):
     def test_card_auto_binds_to_first_machine_and_rejects_transfer(self):
         card = self._card()
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(lic, '_storage_dir', return_value=Path(tmp)):
+            with mock.patch.object(lic, '_storage_dir', return_value=Path(tmp)), \
+                    mock.patch.object(lic, 'ONLINE_REQUIRED', False):
                 self.assertIsNone(lic.load_license(machine=self.machine_a))
                 saved = lic.save_license(card, machine=self.machine_a)
                 self.assertEqual(saved.source, '通用卡密')
@@ -132,7 +135,9 @@ class LicenseTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('DH_RUN_LICENSE_TESTS') == '1', '卖家私钥未配置时跳过')
     def test_card_tampered_and_expired_rejected(self):
         card = self._card()
-        tampered = card[:-1] + ('A' if card[-1] != 'A' else 'B')
+        segments = card.split('.')
+        segments[1] = ('A' if segments[1][0] != 'A' else 'B') + segments[1][1:]
+        tampered = '.'.join(segments)
         with self.assertRaises(lic.LicenseError):
             lic.verify_card(tampered, today=date(2027, 1, 1))
         expired = self._card(expires='2027-01-01')
@@ -143,6 +148,44 @@ class LicenseTests(unittest.TestCase):
         keys = {lic.new_card_key() for _ in range(50)}
         self.assertEqual(len(keys), 50)
         self.assertTrue(all(re.fullmatch(r'[A-HJ-NP-Z2-9]{12}', k) for k in keys))
+
+    @unittest.skipUnless(os.environ.get('DH_RUN_LICENSE_TESTS') == '1', '卖家私钥未配置时跳过')
+    def test_online_activation_saves_issued_code_and_blocks_offline_card(self):
+        from core import online_license as ol
+        real_machine = lic.get_machine_code()
+        card = self._card()
+        issued = self._issue(real_machine)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(lic, '_storage_dir', return_value=Path(tmp)), \
+                mock.patch.object(lic, 'ONLINE_REQUIRED', True), \
+                mock.patch.object(ol, 'ONLINE_REQUIRED', True):
+            with mock.patch.object(ol, '_post', return_value={'ok': True, 'code': issued}) as post:
+                result = ol.activate_online(card, machine=real_machine)
+                self.assertEqual(result.machine, real_machine)
+                self.assertEqual(result.serial, 'SN001')
+                self.assertEqual(post.call_args[0][1]['card'], card)
+                self.assertEqual(post.call_args[0][1]['machine'], real_machine)
+            self.assertEqual(lic.load_license(machine=real_machine).serial, 'SN001')
+            with self.assertRaises(lic.LicenseError):
+                lic.save_license(card, machine=real_machine)
+            with mock.patch.object(ol, '_post', return_value={'valid': True}):
+                ok, _ = ol.check_on_startup()
+                self.assertTrue(ok)
+
+    @unittest.skipUnless(os.environ.get('DH_RUN_LICENSE_TESTS') == '1', '卖家私钥未配置时跳过')
+    def test_startup_check_revoked_clears_license(self):
+        from core import online_license as ol
+        real_machine = lic.get_machine_code()
+        issued = self._issue(real_machine)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(lic, '_storage_dir', return_value=Path(tmp)), \
+                mock.patch.object(ol, 'ONLINE_REQUIRED', True):
+            lic.save_license(issued, machine=real_machine)
+            with mock.patch.object(ol, '_post', return_value={'valid': False, 'reason': '授权已被吊销'}):
+                ok, reason = ol.check_on_startup()
+                self.assertFalse(ok)
+                self.assertIn('吊销', reason)
+                self.assertIsNone(lic.load_license(machine=real_machine))
 
     def test_updates_disabled_in_frozen_commercial_build(self):
         import importlib
