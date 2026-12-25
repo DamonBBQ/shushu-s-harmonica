@@ -100,6 +100,7 @@ from ui.captions import caption
 from ui.mini_window import DEFAULT_OPACITY, MAX_OPACITY, MIN_OPACITY, MiniWindow
 from ui.theme import LIGHT, palette, resolve_theme, stylesheet
 from ui.studio import Studio
+from core.license import UPDATES_ENABLED
 from ui.update_center import UpdateCenter
 from ui.widgets import CheckBox, ComboBox, ElidedLabel, Timeline, clock_text, symbol
 
@@ -333,7 +334,8 @@ class MainWindow(QMainWindow):
         self._updates.available.connect(self._update_available)
         self._updates.scores_installed.connect(self._scores_installed)
         self._updates.restarting.connect(self._restart_for_update)
-        QTimer.singleShot(1500, self._startup_update)
+        if UPDATES_ENABLED:
+            QTimer.singleShot(1500, self._startup_update)
         self.combo_theme.currentIndexChanged.connect(self._theme_changed)
         if not QT5:
             QApplication.styleHints().colorSchemeChanged.connect(self._system_theme_changed)
@@ -453,6 +455,7 @@ class MainWindow(QMainWindow):
         self.btn_update.setObjectName('updateButton')
         self.btn_update.setToolTip('检查程序与内置曲库更新，保留本地曲目')
         self.btn_update.clicked.connect(self._check_for_updates)
+        self.btn_update.setVisible(UPDATES_ENABLED)
         row.addWidget(self.btn_update)
         self.btn_mini = QPushButton('迷你浮窗  F11')
         self.btn_mini.setObjectName('miniLauncher')

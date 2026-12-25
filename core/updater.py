@@ -220,6 +220,9 @@ class ScoreUpdater:
         return None
 
     def check_for_updates(self) -> UpdateCheck:
+        from core.license import UPDATES_ENABLED
+        if not UPDATES_ENABLED:
+            return UpdateCheck(updates=(), total=0)
         remote_scores = _fetch_remote_scores(self.cancel)
         checkpoint(self.cancel)
         managed_scores = self._load_managed_scores()

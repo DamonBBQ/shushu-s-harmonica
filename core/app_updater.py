@@ -123,6 +123,9 @@ class ApplicationUpdater:
         return __version__
 
     def check_for_update(self, current_version: str = __version__) -> ApplicationRelease | None:
+        from core.license import UPDATES_ENABLED
+        if not UPDATES_ENABLED:
+            return None
         try:
             raw = _read_url(
                 _RELEASE_URL,
