@@ -19,7 +19,7 @@
    - **吊销**：该买家下次启动在线复核时立即失效，需续费/重新购买。
    - **解绑**：买家重装系统或更换主板导致机器码变化后，允许重新激活。
    - **删除**：清理测试或误发记录。
-5. 数据保存在服务器 SQLite（`data/activations.db`），可用管理台接口导出备份。
+5. 数据保存在 **WorkBuddy 云服务托管 PostgreSQL**（`public.cards` / `public.events`），已开启行级安全策略，仅服务器持有读写凭据；可在云服务面板或管理台 `/api/admin/export` 导出备份。
 
 ## 买家激活与离线宽限
 
@@ -44,6 +44,6 @@ HarmonicaPlayer.exe --activate <卡密>    # 命令行激活（卡密或专属�
 ## 打包与维护
 
 - 客户端打包：`cd shushu-s-harmonica && build_exe.bat --no-pause`（259 项测试含授权测试）。
-- 服务器更新：修改 `shushu-s-harmonica-server` 后重新发布该目录；SQLite 数据会保留。
+- 服务器更新：修改 `shushu-s-harmonica-server` 后重新发布该目录；云端数据库数据会保留，不必迁移本地文件。
 - 内置更新中心在打包版中关闭，防止买家覆盖授权逻辑。
 - 离线客户端仍无法阻止专业逆向者反编译修改 EXE 跳过校验；如需更高强度，可加代码混淆/加壳。
