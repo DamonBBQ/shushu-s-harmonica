@@ -94,7 +94,9 @@ from core.midi_preprocess import (
 from core.score import SCORE_SUFFIXES, assign_score_artists, is_midi_path, load_score
 from core.updater import ScoreUpdater, UpdateError
 from core.version import __version__
+from ui.artwork import Panorama, cover
 from ui.audio_import import AudioImport
+from ui.captions import caption
 from ui.mini_window import DEFAULT_OPACITY, MAX_OPACITY, MIN_OPACITY, MiniWindow
 from ui.theme import LIGHT, palette, resolve_theme, stylesheet
 from ui.studio import Studio
@@ -112,6 +114,7 @@ _AUDIO_SUFFIXES = ('.mp3', '.wav', '.flac')
 _SCORE_SOURCE_ROLE = Qt.UserRole + 1
 _SCORE_GROUP_ROLE = Qt.UserRole + 2
 _SCORE_FAVORITE_ROLE = Qt.UserRole + 3
+_SCORE_ARTIST_ROLE = Qt.UserRole + 4
 _SONG_PREFERENCES_KEY = 'playback/songPreferences'
 _FAVORITES_KEY = 'library/favorites'
 _COLLAPSED_GROUPS_KEY = 'library/collapsedGroups'
@@ -165,7 +168,9 @@ class _ScoreListDelegate(QStyledItemDelegate):
     colors = LIGHT
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
-        return QSize(0, max(42, option.fontMetrics.height() + 16))
+        if index.data(_SCORE_GROUP_ROLE) is not None:
+            return QSize(0, max(36, option.fontMetrics.height() + 12))
+        return QSize(0, max(56, option.fontMetrics.height() + 34))
 
     @staticmethod
     def _heart_rect(option: QStyleOptionViewItem) -> QRect:
@@ -204,24 +209,31 @@ class _ScoreListDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(rect, 8, 8)
         font = option.font
         title = index.data(Qt.DisplayRole) or ''
-        painter.setPen(QColor(colors.text))
         if index.data(_SCORE_GROUP_ROLE) is not None:
             font.setBold(True)
+            font.setPixelSize(15)
             painter.setFont(font)
-            label = rect.adjusted(10, 0, -8, 0)
+            painter.setPen(QColor(colors.secondary))
+            label = rect.adjusted(8, 0, -8, 0)
         else:
             heart = self._heart_rect(option)
             self._draw_heart(painter, heart, bool(index.data(_SCORE_FAVORITE_ROLE)))
-            badge = QRect(heart.left() - 42, rect.top(), 38, rect.height())
+            path = Path(index.data(Qt.UserRole))
+            title, artist, edition = caption(path.stem, index.data(_SCORE_ARTIST_ROLE) or '')
+            source = '内置' if index.data(_SCORE_SOURCE_ROLE) == 'git' else '本地'
+            kind = 'MIDI' if is_midi_path(path) else 'TXT'
+            metadata = ' · '.join(filter(None, (artist, kind, source, edition)))
+            y = rect.center().y()
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.drawPixmap(QRect(rect.x() + 9, y - 19, 40, 40), cover(title))
+            label = QRect(rect.x() + 60, y - 21, max(0, rect.width() - 101), 25)
             small = painter.font()
             small.setPixelSize(13)
             painter.setFont(small)
             painter.setPen(QColor(colors.secondary))
-            source = 'Git' if index.data(_SCORE_SOURCE_ROLE) == 'git' else '本地'
-            painter.drawText(badge, Qt.AlignCenter, source)
-            label = rect.adjusted(28 if title.startswith('    ') else 12, 0, -82, 0)
-            title = title.partition('] ')[2]
-            font.setWeight(font.Weight.DemiBold if selected else font.Weight.Normal)
+            painter.drawText(label.translated(0, 21), Qt.AlignVCenter | Qt.AlignLeft,
+                             painter.fontMetrics().elidedText(metadata, Qt.ElideRight, label.width()))
+            font.setBold(selected)
             painter.setFont(font)
             painter.setPen(QColor(colors.accent if selected else colors.text))
         painter.drawText(label, Qt.AlignVCenter | Qt.AlignLeft,
@@ -360,7 +372,7 @@ class MainWindow(QMainWindow):
         body.addWidget(library, 2)
         right = QVBoxLayout()
         body.addLayout(right, 3)
-        right.addWidget(player, 6)
+        right.addWidget(player, 7)
         right.addWidget(settings, 5)
         self._panel_layouts = (library.layout(), player.layout(), settings.layout())
         self._columns = body
@@ -380,7 +392,7 @@ class MainWindow(QMainWindow):
 
     def _adapt_layout(self):
         # Fit a scaled laptop desktop by reducing padding, never the type size.
-        compact = self.height() < 650 or self.width() < 900
+        compact = self.height() < 710 or self.width() < 900
         if compact == self._compact:
             return
         self._compact = compact
@@ -389,15 +401,19 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(*margins)
         for layout in (root, self._columns, self._right_column):
             layout.setSpacing(8 if compact else 16)
-        inset = 10 if compact else 16
+        inset = 8 if compact else 16
         for layout in self._panel_layouts:
             layout.setContentsMargins(inset, inset, inset, inset)
         library, player, _ = self._panel_layouts
         library.setSpacing(8 if compact else 12)
-        player.setSpacing(4 if compact else 8)
+        player.setSpacing(3 if compact else 7)
+        self._panorama.setFixedHeight(74 if compact else 118)
+        self._panorama.layout().setContentsMargins(14 if compact else 22, 5, 0, 5)
+        self.lbl_track.setStyleSheet('font-size: 24px;' if compact else '')
+        self.btn_studio.setText('试听' if compact else '试听与优化')
         self._key_hint.setVisible(not compact)
         self._update_library_summary()
-        self._settings_grid.setVerticalSpacing(4 if compact else 8)
+        self._settings_grid.setVerticalSpacing(2 if compact else 8)
         self._settings_grid.setContentsMargins(0, 6 if compact else 12, 0, 0)
 
     @staticmethod
@@ -412,7 +428,7 @@ class MainWindow(QMainWindow):
     def _header(self):
         row = QHBoxLayout()
         row.setSpacing(12)
-        logo = symbol('logo', '#125AC6')
+        logo = symbol('logo', '#006755')
         self.setWindowIcon(logo)
         mark = QLabel()
         mark.setPixmap(logo.pixmap(40, 40))
@@ -452,7 +468,9 @@ class MainWindow(QMainWindow):
         heading = QLabel('曲库')
         heading.setObjectName('section')
         header.addWidget(heading, 1)
-        self.btn_refresh = QPushButton('刷新')
+        self.btn_refresh = QPushButton()
+        self.btn_refresh.setAccessibleName('刷新曲库')
+        self.btn_refresh.setIconSize(QSize(20, 20))
         self.btn_refresh.setObjectName('refreshButton')
         self.btn_refresh.setToolTip('重新扫描本地曲库')
         self.btn_refresh.clicked.connect(lambda: self._refresh_scores(preserve_scroll=True))
@@ -560,26 +578,29 @@ class MainWindow(QMainWindow):
     def _player_panel(self):
         panel, player = self._panel()
         player.setSpacing(8)
-        title_row = QHBoxLayout()
-        title_row.setSpacing(12)
+        self._panorama = Panorama()
+        art = QHBoxLayout(self._panorama)
+        art.setSpacing(0)
+        heading = QVBoxLayout()
+        heading.setSpacing(3)
+        heading.addStretch()
+        meta = QHBoxLayout()
+        meta.setSpacing(10)
         self.lbl_format = QLabel()
         self.lbl_format.setObjectName('format')
-        title_row.addWidget(self.lbl_format)
+        meta.addWidget(self.lbl_format, 0, Qt.AlignVCenter)
+        self.lbl_artist = ElidedLabel()
+        self.lbl_artist.setObjectName('artist')
+        meta.addWidget(self.lbl_artist, 1)
+        heading.addLayout(meta)
         self.lbl_track = ElidedLabel()
         self.lbl_track.setObjectName('trackTitle')
-        title_row.addWidget(self.lbl_track, 1)
-        self.btn_studio = QPushButton('试听与优化')
-        self.btn_studio.setToolTip('对比旋律与按键计划，调整演奏风格、音域和节奏')
-        self.btn_studio.clicked.connect(self._open_studio)
-        title_row.addWidget(self.btn_studio)
-        self.chk_dry = CheckBox('仅测试')
-        self.chk_dry.setToolTip('仅沿时间轴演示，不发送任何按键')
-        self.chk_dry.setChecked(True)
-        self.chk_dry.toggled.connect(self._update_input_mode)
-        title_row.addWidget(self.chk_dry)
-        player.addLayout(title_row)
+        heading.addWidget(self.lbl_track)
+        heading.addStretch()
+        art.addLayout(heading, 55)
+        art.addStretch(45)
+        player.addWidget(self._panorama)
         self.lbl_info = ElidedLabel()
-        self.lbl_info.setTextFormat(Qt.PlainText)
         self.lbl_info.setObjectName('info')
         player.addWidget(self.lbl_info)
         self.track_progress = Timeline()
@@ -602,22 +623,49 @@ class MainWindow(QMainWindow):
             button.setAccessibleName(name)
             button.setToolTip(f'{name}，切换后手动播放')
             button.clicked.connect(lambda checked=False, delta=step: self._step_song(delta))
-        self.btn_play = QPushButton('播放')
-        self.btn_play.setObjectName('primary')
+        self.btn_play = QPushButton()
+        self.btn_play.setObjectName('playButton')
+        self.btn_play.setAccessibleName('播放')
         self.btn_play.clicked.connect(self._start_play)
-        self.btn_pause = QPushButton('暂停')
+        self.btn_pause = QPushButton()
+        self.btn_pause.setObjectName('pauseButton')
+        self.btn_pause.setAccessibleName('暂停')
         self.btn_pause.clicked.connect(self._toggle_pause)
-        self.btn_stop = QPushButton('停止')
+        self.btn_stop = QPushButton()
+        self.btn_stop.setAccessibleName('急停')
         self.btn_stop.setObjectName('stopButton')
         self.btn_stop.clicked.connect(self._stop)
-        actions = QHBoxLayout()
-        actions.setSpacing(12)
-        for button, weight in ((self.btn_previous, 0), (self.btn_play, 4), (self.btn_pause, 3),
-                               (self.btn_stop, 3), (self.btn_next, 0)):
+        self.btn_studio = QPushButton('试听与优化')
+        self.btn_studio.setObjectName('studio')
+        self.btn_studio.setAccessibleName('试听与优化')
+        self.btn_studio.setToolTip('对比旋律与按键计划，调整演奏风格、音域和节奏')
+        self.btn_studio.clicked.connect(self._open_studio)
+        self.chk_dry = CheckBox('仅测试')
+        self.chk_dry.setToolTip('仅沿时间轴演示，不发送任何按键')
+        self.chk_dry.setChecked(True)
+        self.chk_dry.toggled.connect(self._update_input_mode)
+        actions = QGridLayout()
+        actions.setHorizontalSpacing(10)
+        actions.setColumnStretch(0, 1)
+        actions.setColumnStretch(2, 1)
+        actions.addWidget(self.chk_dry, 0, 0, Qt.AlignLeft)
+        transport = QHBoxLayout()
+        transport.setSpacing(9)
+        actions.addLayout(transport, 0, 1)
+        for button in (self.btn_previous, self.btn_play, self.btn_pause, self.btn_next, self.btn_stop):
+            primary = button in (self.btn_play, self.btn_pause)
             button.setProperty('transport', True)
-            button.setMinimumWidth(44)
-            button.setIconSize(QSize(20, 20))
-            actions.addWidget(button, weight)
+            size = 48 if primary else 38
+            button.setFixedSize(size, size)
+            button.setIconSize(QSize(24, 24) if primary else QSize(22, 22))
+        for button in (self.btn_previous, self.btn_play, self.btn_pause, self.btn_next):
+            transport.addWidget(button)
+        tools = QHBoxLayout()
+        tools.setSpacing(6)
+        tools.addWidget(self.btn_stop)
+        tools.addStretch(1)
+        tools.addWidget(self.btn_studio)
+        actions.addLayout(tools, 0, 2)
         self.btn_play.setToolTip('播放 · Shift+F9 可播放或停止')
         self.btn_pause.setToolTip('暂停或继续 · Shift+F10')
         self.btn_stop.setToolTip('急停 · Shift+F8')
@@ -675,7 +723,25 @@ class MainWindow(QMainWindow):
         self.spin_transpose.valueChanged.connect(self._on_transpose_changed)
         transpose_label.setBuddy(self.spin_transpose)
         self.spin_transpose.setAccessibleName(transpose_label.text())
-        grid.addWidget(self.spin_transpose, 1, 1)
+        self.spin_transpose.setButtonSymbols(QSpinBox.NoButtons)
+        self.spin_transpose.setObjectName('transpose')
+        self.spin_transpose.setAlignment(Qt.AlignCenter)
+        self.spin_transpose.setFixedWidth(78)
+        transpose = QHBoxLayout()
+        transpose.setSpacing(2)
+        self.btn_lower = QPushButton('−')
+        self.btn_raise = QPushButton('+')
+        for button, name, action in ((self.btn_lower, '降低一个半音', self.spin_transpose.stepDown),
+                                     (self.btn_raise, '升高一个半音', self.spin_transpose.stepUp)):
+            button.setAccessibleName(name)
+            button.setToolTip(name)
+            button.setObjectName('pitchStep')
+            button.setFixedWidth(32)
+            button.clicked.connect(action)
+        transpose.addWidget(self.btn_lower)
+        transpose.addWidget(self.spin_transpose)
+        transpose.addWidget(self.btn_raise)
+        grid.addLayout(transpose, 1, 1)
         self.chk_auto_fit = CheckBox('自动适配音域')
         self.chk_auto_fit.setChecked(True)
         self.chk_auto_fit.toggled.connect(self._update_info)
@@ -766,11 +832,17 @@ class MainWindow(QMainWindow):
         self.track_progress.update()
         self.lbl_state.setStyleSheet(f'color: {colors.state(self._state)};')
         self._search_icon.setIcon(symbol('search', colors.secondary))
-        self.btn_mini.setIcon(symbol('mini', colors.text))
+        self._panorama.colors = colors
+        self._panorama.update()
+        self.btn_refresh.setIcon(symbol('refresh', colors.secondary))
+        self.btn_update.setIcon(symbol('download', colors.text))
+        self.btn_mini.setIcon(symbol('mini', colors.panel, colors.panel))
+        self.btn_studio.setIcon(symbol('headphones', colors.accent, colors.secondary))
+        self.btn_add.setIcon(symbol('add', colors.accent, colors.secondary))
         self.btn_previous.setIcon(symbol('previous', colors.text))
         self.btn_next.setIcon(symbol('next', colors.text))
         self.btn_play.setIcon(symbol('play', colors.on_accent, colors.secondary))
-        self.btn_pause.setIcon(symbol('play' if self._state == 'paused' else 'pause', colors.text))
+        self.btn_pause.setIcon(symbol('play' if self._state == 'paused' else 'pause', colors.on_accent))
         self.btn_stop.setIcon(symbol('stop', colors.danger, colors.secondary))
         self._mini.apply_theme(colors)
         self._updates._colors = colors
@@ -904,7 +976,7 @@ class MainWindow(QMainWindow):
 
     def _save_mini_position(self):
         if self._mini.isVisible():
-            self._settings.setValue('miniWindow/position', self._mini.pos())
+            self._settings.setValue('miniWindow/position', self._mini.collapsed_position())
 
     def _restore_main_from_mini(self):
         activate = self._state not in _ACTIVE_STATES and not (self._player and self._player.active)
@@ -996,6 +1068,7 @@ class MainWindow(QMainWindow):
             item = QListWidgetItem(f'{prefix}[{badge}] {title}')
             item.setData(Qt.UserRole, str(path))
             item.setData(_SCORE_SOURCE_ROLE, source)
+            item.setData(_SCORE_ARTIST_ROLE, artists.get(path.name, ''))
             item.setData(_SCORE_FAVORITE_ROLE, liked)
             item.setToolTip(
                 f'{self._source_name(source)}曲目\n{path}\n'
@@ -2200,6 +2273,8 @@ class MainWindow(QMainWindow):
         self.btn_play.setEnabled(configurable and self._plan is not None and bool(self._plan[1]))
         self.btn_stop.setEnabled(active and not self._closing)
         self.btn_pause.setEnabled(not self._closing and self._state in ('playing', 'waiting_game', 'paused'))
+        self.btn_pause.setVisible(self.btn_pause.isEnabled())
+        self.btn_play.setVisible(not self.btn_pause.isEnabled())
         for widget in (self.library_tabs, self.list_scores, self.btn_add, self.btn_delete, self.btn_refresh, self.btn_update,
                        self.edit_score_search, self.combo_score_source,
                        self.slider_speed, self.chk_auto_fit, self.chk_loop,
@@ -2208,6 +2283,8 @@ class MainWindow(QMainWindow):
         selected_path = self._selected_path()
         self.btn_delete.setEnabled(configurable and selected_path is not None and not self._score_loading)
         self.spin_transpose.setEnabled(configurable)
+        self.btn_lower.setEnabled(configurable and self.spin_transpose.value() > self.spin_transpose.minimum())
+        self.btn_raise.setEnabled(configurable and self.spin_transpose.value() < self.spin_transpose.maximum())
         self.chk_dry.setEnabled(configurable and sys.platform == 'win32')
         has_midi = self._current_midi_analysis() is not None
         self.btn_midi.setEnabled(configurable and has_midi)
@@ -2224,9 +2301,14 @@ class MainWindow(QMainWindow):
 
     def _update_mini(self):
         item = self.list_scores.currentItem()
-        title = self._plan[0].name if self._plan is not None else (item.text() if item else '')
-        self.lbl_track.set_full_text(title or '未选曲谱')
         path = self._selected_path()
+        name = self._plan[0].name if self._plan is not None else (path.stem if path else '')
+        title, artist, edition = caption(name, item.data(_SCORE_ARTIST_ROLE) if item else '')
+        self.lbl_track.set_full_text(title or '未选曲谱')
+        self.lbl_artist.set_full_text(' · '.join(filter(None, (artist, edition))) or ('当前曲目' if title else ''))
+        self.lbl_artist.setVisible(bool(title))
+        if path:
+            self.lbl_track.setToolTip(path.name)
         self.lbl_format.setVisible(path is not None)
         self.lbl_format.setText('MIDI' if path and is_midi_path(path) else 'TXT')
         self._mini.set_clock(self.lbl_elapsed.text(), self.lbl_duration.text(),
@@ -2241,7 +2323,7 @@ class MainWindow(QMainWindow):
             can_play=self.btn_play.isEnabled(),
             can_pause=self.btn_pause.isEnabled(),
             can_stop=self.btn_stop.isEnabled(),
-            state=self._state,
+            state=self._state, dry_run=self.chk_dry.isChecked(),
         )
 
     def _on_state(self, state: str):
@@ -2249,8 +2331,8 @@ class MainWindow(QMainWindow):
         self._state = state
         self.lbl_state.setText(_STATE_TEXT.get(state, state))
         self.lbl_state.setStyleSheet(f'color: {self._colors.state(state)};')
-        self.btn_pause.setText('继续' if state == 'paused' else '暂停')
-        self.btn_pause.setIcon(symbol('play' if state == 'paused' else 'pause', self._colors.text))
+        self.btn_pause.setAccessibleName('继续' if state == 'paused' else '暂停')
+        self.btn_pause.setIcon(symbol('play' if state == 'paused' else 'pause', self._colors.on_accent))
         if state in ('countdown', 'playing'):
             if state == 'playing' and previous == 'countdown':
                 self.lbl_progress.setText('等待起音…')

@@ -116,6 +116,34 @@ def symbol(name: str, color: str, disabled: str | None = None) -> QIcon:
         p.setPen(QPen(QColor(color), 2, Qt.SolidLine, Qt.RoundCap))
         p.drawEllipse(QRectF(3, 3, 13, 13))
         p.drawLine(14, 14, 21, 21)
+    elif name in ('restore', 'list', 'headphones', 'refresh', 'add', 'download'):
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(color), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if name == 'restore':
+            for _ in range(2):
+                p.drawLine(4, 20, 10, 14)
+                p.drawLine(4, 14, 4, 20)
+                p.drawLine(4, 20, 10, 20)
+                p.translate(24, 24)
+                p.rotate(180)
+        elif name == 'list':
+            for y in (5, 12, 19):
+                p.drawPoint(3, y)
+                p.drawLine(8, y, 21, y)
+        elif name == 'headphones':
+            p.drawArc(QRectF(3, 3, 18, 18), 0, 180 * 16)
+            for x in (3, 16):
+                p.drawRoundedRect(QRectF(x, 12, 5, 8), 2, 2)
+        elif name == 'refresh':
+            p.drawArc(QRectF(4, 4, 16, 16), 55 * 16, 285 * 16)
+            p.drawPolyline(QPolygonF([QPointF(9, 3), QPointF(16.5, 5), QPointF(13, 11)]))
+        elif name == 'add':
+            p.drawLine(4, 12, 20, 12)
+            p.drawLine(12, 4, 12, 20)
+        elif name == 'download':
+            p.drawLine(12, 3, 12, 15)
+            p.drawPolyline(QPolygonF([QPointF(7, 10), QPointF(12, 15), QPointF(17, 10)]))
+            p.drawLine(4, 20, 20, 20)
     p.end()
     icon = QIcon(image)
     if disabled:
@@ -191,37 +219,40 @@ class Timeline(QProgressBar):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        width = self.width()
-        height = self.height() - 8
+        width, height = self.width(), self.height()
         elapsed = width * self.value() / self.maximum()
         step = width / len(self.bins)
-        bar = min(12, step * .68)
+        bar = min(10, step * .61)
         peak = max(1, max(self.bins))
-        chart_height = height - (18 if any(b for _, b in self.markers)
-                                 else 10 if any(a for a, _ in self.markers) else 0)
-        for i, count in enumerate(self.bins):
-            if not count:
-                continue
-            middle = (i + .5) * step
-            h = max(2, count / peak * chart_height)
-            p.setBrush(QColor(self.colors.secondary if middle <= elapsed else self.colors.accent))
-            p.drawRoundedRect(QRectF(middle - bar / 2, height - h, bar, h), bar / 2, bar / 2)
-        for i, (dense, outside) in enumerate(self.markers):
+        dense_row = any(a for a, _ in self.markers)
+        outside_row = any(b for _, b in self.markers)
+        top = 8 * (dense_row + outside_row)
+        chart_height = height - top - 12
+        colors = self.colors
+        pending = QColor(colors.accent)
+        pending.setAlpha(172)
+        for i, (count, (dense, outside)) in enumerate(zip(self.bins, self.markers)):
             x = (i + .5) * step
+            if count:
+                h = max(3, count / peak * chart_height)
+                p.setBrush(QColor(colors.accent) if x <= elapsed else pending)
+                p.drawRoundedRect(QRectF(x - bar / 2, top + (chart_height - h) / 2, bar, h),
+                                  bar / 2, bar / 2)
             if dense:
-                p.setBrush(QColor(self.colors.danger))
-                p.drawEllipse(QPointF(x, 4), 3, 3)
+                p.setBrush(QColor(colors.danger))
+                p.drawEllipse(QPointF(x, 3), 1.8, 1.8)
             if outside:
-                p.setBrush(QColor(self.colors.warning))
-                p.drawPolygon([QPointF(x-4, 16), QPointF(x, 9), QPointF(x+4, 16)])
-        p.setBrush(QColor(self.colors.line))
-        p.drawRoundedRect(QRectF(0, height + 4, width, 4), 2, 2)
+                p.setBrush(QColor(colors.warning))
+                p.drawPolygon(QPolygonF([QPointF(x-2.5, top-2), QPointF(x, top-7), QPointF(x+2.5, top-2)]))
+        p.setBrush(QColor(colors.line))
+        p.drawRoundedRect(QRectF(0, height - 6, width, 3), 1.5, 1.5)
         if elapsed > 0:
-            p.setBrush(QColor(self.colors.accent))
-            p.drawRoundedRect(QRectF(0, height + 4, elapsed, 4), 2, 2)
-            x = min(width - 1, max(1, elapsed))
-            p.setPen(QPen(QColor(self.colors.panel), 5))
-            p.drawLine(QPointF(x, 1), QPointF(x, height + 6))
-            p.setPen(QPen(QColor(self.colors.text), 2))
-            p.drawLine(QPointF(x, 1), QPointF(x, height + 6))
+            p.setBrush(QColor(colors.accent))
+            p.drawRoundedRect(QRectF(0, height - 6, elapsed, 3), 1.5, 1.5)
+            x = min(width - 4, max(4, elapsed))
+            p.drawEllipse(QPointF(x, height - 4.5), 4, 4)
+            p.setPen(QPen(QColor(colors.panel), 4))
+            p.drawLine(QPointF(x, top), QPointF(x, height - 10))
+            p.setPen(QPen(QColor(colors.text), 1.5))
+            p.drawLine(QPointF(x, top), QPointF(x, height - 10))
         p.end()

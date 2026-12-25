@@ -61,6 +61,12 @@ dist\HarmonicaPlayer-<版本>-windows-x64.zip.sha256
 
 `tools/build_from_image_tabs.py` 与 [图片曲谱键位版](图片曲谱_键位版.md) 仅保留作早期转录资料参考。当前 Git 曲库不再包含该工具生成的 TXT；如需复现，请在仓库外副本运行，避免重新写入 `scores/` 或覆盖现有曲库。
 
+## 刷新界面截图
+
+在仓库根目录运行 `python tools/capture_ui.py`，使用临时配置、Qt 离屏窗口和「仅测试」模式生成 `docs/images/` 中的主窗口、浮窗、试听、转谱和 MIDI 截图。脚本不注册热键，不发送按键。默认使用内置的《七里香》和《千本樱》，如曲库已更名，请同步更新脚本的选曲条件。
+
+加上 `--check-updates` 会联网读取 GitHub 正式版本和曲库清单，成功后另存更新中心截图。加上 `--output 目录` 可以先预览到其他目录。提交前在浅色、深色、紧凑布局和浮窗收展状态下复查原图，运行测试检查文档图片路径与 PNG 文件。
+
 ## Windows 自动验证
 
 [Windows x64 工作流](../.github/workflows/windows.yml)在主分支的程序、测试、曲库或打包配置变化时运行，也可以从 Actions 手动启动。Windows Server 2022 使用 Python 3.12 x64 执行 `build_exe.bat --no-pause`，校验 ZIP 和 SHA-256，并检查离屏 EXE 是否能保持运行 5 秒。成功的任务保留 7 天构建产物。主分支推送和手动构建只有读取权限。

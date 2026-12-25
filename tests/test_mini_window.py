@@ -224,6 +224,76 @@ class MiniWindowTest(unittest.TestCase):
         self.assertEqual(w.list_scores.font().pixelSize(), 16)
         self.assertFalse(w.list_scores.alternatingRowColors())
 
+    def test_picker_releases_space_and_returns_to_bottom_anchor(self):
+        w = self.window
+        w.btn_mini.click()
+        mini = w._mini
+        self.app.processEvents()
+        collapsed_height = mini.height()
+        area = mini.screen().availableGeometry()
+        anchor = QPoint(area.x() + 12, area.bottom() - collapsed_height - 5)
+        mini.move(anchor)
+        for restore in (False, True):
+            mini._choose.click()
+            self.app.processEvents()
+            self.assertGreater(mini.height(), collapsed_height)
+            self.assertLessEqual(mini.geometry().bottom(), area.bottom())
+            self.assertEqual(mini.collapsed_position(), anchor)
+            if restore:
+                mini._restore.click()
+                self.app.processEvents()
+                w.btn_mini.click()
+            else:
+                mini._choose.click()
+            self.app.processEvents()
+            self.assertTrue(mini._library.isHidden())
+            self.assertEqual(mini.height(), collapsed_height)
+            self.assertEqual(mini.pos(), anchor)
+
+    def test_player_transport_and_pitch_steps(self):
+        w = self.window
+        w.btn_raise.click()
+        self.assertEqual(w.spin_transpose.value(), 1)
+        w.spin_transpose.setValue(12)
+        self.assertFalse(w.btn_raise.isEnabled())
+        w.btn_lower.click()
+        self.assertEqual(w.spin_transpose.value(), 11)
+        w.btn_reset.click()
+        self.assertEqual(w.spin_transpose.value(), 0)
+        for state in ('countdown', 'playing', 'paused', 'waiting_game', 'idle'):
+            w._on_state(state)
+            self.app.processEvents()
+            paused = state == 'paused'
+            self.assertEqual(w.btn_pause.isVisible(), state in ('paused', 'playing', 'waiting_game'))
+            self.assertEqual(w.btn_play.isVisible(), not w.btn_pause.isVisible())
+            self.assertEqual(w.btn_pause.accessibleName(), '继续' if paused else '暂停')
+            self.assertEqual(w.btn_stop.isEnabled(), state != 'idle')
+            self.assertEqual(w.btn_raise.isEnabled(), state == 'idle')
+            self.assertEqual(w.btn_lower.isEnabled(), state == 'idle')
+            self.assertFalse(w._mini._action.icon().isNull())
+
+    def test_caption_keeps_original_file_searchable_and_picker_selectable(self):
+        w = self.window
+        path = self.write_score('【FF14】七里香 - 周杰伦.txt')
+        self.write_score('晴天 - 周杰伦.txt')
+        self.write_score('安静{周杰伦}.txt')
+        w.edit_score_search.setText('【FF14】')
+        self.wait_for(lambda: w._selected_path() == path and w._plan is not None)
+        self.assertEqual(w.lbl_track.accessibleName(), '七里香')
+        self.assertIn('周杰伦', w.lbl_artist.accessibleName())
+        self.assertEqual(w.lbl_track.toolTip(), path.name)
+        self.assertIn(path.stem, w.list_scores.currentItem().text())
+        for mode in ('dark', 'light'):
+            w.combo_theme.setCurrentIndex(w.combo_theme.findData(mode))
+            self.assertFalse(w.grab().isNull())
+            w.btn_mini.click()
+            w._mini._choose.click()
+            self.app.processEvents()
+            self.assertFalse(w._mini.grab().isNull())
+            self.assertEqual(w._mini._title.accessibleName(), '七里香')
+            self.assertEqual(w._mini._library.currentRow(), w.list_scores.currentRow())
+            w._mini._restore.click()
+
     def test_navigation_stays_in_filter_and_skips_group_headers(self):
         w = self.window
         paths = [self.write_score(f'{n} - 周杰伦.txt') for n in ('一', '二', '三')]

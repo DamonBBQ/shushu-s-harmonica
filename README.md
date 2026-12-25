@@ -1,24 +1,24 @@
 # shushu-s-harmonica
 
-三角洲行动 PC 口琴自动演奏器 · `v2.0.0`
+三角洲行动 PC 口琴自动演奏器 · `v2.1.0`
 
 ## 主窗口
 
-![浅色主窗口，显示曲库、音符密度与演奏设置](docs/screenshot.png)
+![浅色主窗口，显示曲库、当前曲目、音符密度和演奏设置](docs/images/main-light.png)
 
-默认跟随系统，右上角可切换浅色与[深色外观](docs/screenshot-dark.png)。
+默认跟随系统，也可以在右上角切换外观。查看[浅色原图](docs/images/main-light.png) · [深色原图](docs/images/main-dark.png) · [小屏布局](docs/images/compact.png)。
 
 ## 置顶迷你浮窗
 
-![迷你浮窗，显示展开的选曲列表、播放控制和透明度滑块](docs/mini-window.png)
+<img src="docs/images/mini-light.png" alt="浅色迷你浮窗，选曲和透明度可直接操作" width="364"> <img src="docs/images/mini-playing.png" alt="深色迷你浮窗，播放中显示进度、暂停和急停" width="364">
 
-截图来自 macOS 上的 Qt 离屏「仅测试」窗口。
+按 `F11` 收起或展开主窗口。点击「选曲」打开[曲目列表](docs/images/picker-dark.png)，拖动底部滑块调整透明度。图片未加载时可[打开截图目录](docs/images/)。
 
 ## 安装方法
 
 ### Windows 打包版
 
-[下载 v2.0.0 Windows 32 位（x86）](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v2.0.0/HarmonicaPlayer-2.0.0-windows-x86.zip) · [下载 v2.0.0 Windows x64 完整包](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v2.0.0/HarmonicaPlayer-2.0.0-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/DamonBBQ/shushu-s-harmonica/releases/tag/v2.0.0)。无需安装 Python。
+[下载 v2.1.0 Windows 32 位（x86）](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v2.1.0/HarmonicaPlayer-2.1.0-windows-x86.zip) · [下载 v2.1.0 Windows x64 完整包](https://github.com/DamonBBQ/shushu-s-harmonica/releases/download/v2.1.0/HarmonicaPlayer-2.1.0-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/DamonBBQ/shushu-s-harmonica/releases/tag/v2.1.0)。无需安装 Python。
 
 请按 Windows 系统类型选包，两种版本分目录安装。将程序解压到独立文件夹，使 `HarmonicaPlayer.exe` 和 `scores/` 位于同一目录。右键 EXE，选择「以管理员身份运行」。 [Windows 打包步骤](docs/DEVELOPMENT.md#打包为-exe)
 
