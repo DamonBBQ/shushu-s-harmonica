@@ -32,8 +32,8 @@ class ActivationDialog(QDialog):
         layout.addWidget(title)
 
         intro = QLabel(
-            '本软件为单机授权：激活码与本机硬件绑定，一份授权仅限一台电脑使用。\n'
-            '将程序文件夹转发给他人，对方电脑上无法运行。'
+            '本软件为单机授权：激活后与本机硬件绑定，一份授权仅限一台电脑使用。\n'
+            '输入卖家提供的卡密即可自动绑定本机，无需发送机器码；将程序文件夹转发给他人，对方电脑上无法运行。'
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -54,7 +54,7 @@ class ActivationDialog(QDialog):
 
         layout.addWidget(QLabel('激活码：'))
         self.code_edit = QPlainTextEdit()
-        self.code_edit.setPlaceholderText('请粘贴 DH1. 开头的完整激活码')
+        self.code_edit.setPlaceholderText('请粘贴 DHK1. 通用卡密，或 DH1. 专属激活码')
         self.code_edit.setFixedHeight(90)
         layout.addWidget(self.code_edit)
 

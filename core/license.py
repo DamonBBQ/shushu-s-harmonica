@@ -1,9 +1,12 @@
-"""商业版单机授权：硬件指纹绑定 + RSA/SHA-256 签名激活码。
+"""商业版单机授权：硬件指纹绑定 + RSA/SHA-256 签名激活码 / 通用卡密。
 
-设计目标：
-- 一份激活码只对一台电脑有效；把整个程序目录转发给别人，对方机器指纹不同即无法启动。
-- 离线可验证，无需联网服务器；私钥只存在于卖家工具中，客户端仅内置公钥。
-- 授权文件保存在系统 ProgramData（不随程序目录转发），不与曲谱、EXE 混放。
+支持两种售卖方式：
+1. 专属激活码 DH1：卖家按买家机器码签发，绑定机器后发回（最严格）。
+2. 通用卡密 DHK1：卖家预生成一批卡密，买家自行粘贴激活，程序自动绑定本机，
+   无需买家发机器码；授权文件保存在 ProgramData，转发程序目录给别人无效。
+   （离线模式下无法阻止买家主动转发未使用的卡密本身，需在线激活服务器才能彻底杜绝。）
+
+私钥只存在于卖家工具中，客户端仅内置公钥；授权文件不随程序目录转发。
 """
 from __future__ import annotations
 
@@ -13,10 +16,11 @@ import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 from core.license_keys import PUBLIC_KEY_E, PUBLIC_KEY_N
@@ -27,10 +31,12 @@ COMMERCIAL_EDITION = True
 UPDATES_ENABLED = not (COMMERCIAL_EDITION and getattr(sys, 'frozen', False))
 
 CODE_PREFIX = 'DH1'
+CARD_PREFIX = 'DHK1'
 MACHINE_RE = re.compile(r'^[0-9A-F]{4}(?:-[0-9A-F]{4}){3}$')
 # EMSA-PKCS1-v1_5 DigestInfo 前缀 (SHA-256)
 _DIGEST_INFO_PREFIX = bytes.fromhex('3031300d060960864801650304020105000420')
 _FINGERPRINT_SALT = b'delta-harmonica-commercial-license-v1'
+_CARD_BIND_SALT = b'delta-harmonica-card-binding-v1'
 _NO_WINDOW = 0x08000000
 _APP_DIR = 'DeltaHarmonica'
 _LICENSE_FILE = 'license.key'
@@ -48,6 +54,13 @@ class License:
     buyer: str
     serial: str
     source: str = ''
+
+
+@dataclass(frozen=True)
+class Card:
+    key: str
+    expires: str
+    buyer: str
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -84,6 +97,50 @@ def _rsa_verify(plain: bytes, signature: bytes, public_n: int, public_e: int) ->
     em = pow(value, public_e, public_n).to_bytes(size, 'big')
     expected = b'\x00\x01' + b'\xff' * (size - len(_digest_info(plain)) - 3) + b'\x00' + _digest_info(plain)
     return hmac.compare_digest(em, expected)
+
+
+def _sign_payload(payload: dict, prefix: str, private_file: str | Path) -> str:
+    """用卖家私钥签发 DH1 专属激活码或 DHK1 通用卡密。"""
+    data = json.loads(Path(private_file).read_text(encoding='utf-8-sig'))
+    private_n = int(data['n'], 16)
+    private_d = int(data['d'], 16)
+    body = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+    signed_part = f'{prefix}.{_b64url_encode(body)}'.encode('ascii')
+    signature = _rsa_sign(signed_part, private_n, private_d)
+    return f'{prefix}.{_b64url_encode(body)}.{_b64url_encode(signature)}'
+
+
+def _signed_payload(text: str, prefix: str) -> dict:
+    """校验签名并返回 payload。"""
+    if not isinstance(text, str):
+        raise LicenseError('授权内容为空')
+    segments = text.strip().split('.')
+    if len(segments) != 3 or segments[0] != prefix:
+        raise LicenseError('激活码格式不正确')
+    try:
+        body = _b64url_decode(segments[1])
+        signature = _b64url_decode(segments[2])
+    except Exception as exc:
+        raise LicenseError('激活码已损坏') from exc
+    signed_part = f'{prefix}.{segments[1]}'.encode('ascii')
+    if not _rsa_verify(signed_part, signature, int(PUBLIC_KEY_N, 16), int(PUBLIC_KEY_E, 16)):
+        raise LicenseError('激活码校验失败，非本软件官方授权')
+    try:
+        payload = json.loads(body.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LicenseError('激活码内容无效') from exc
+    return payload
+
+
+def _check_expiry(expires: str, today: date) -> None:
+    if expires == '永久':
+        return
+    try:
+        expiry = date.fromisoformat(expires)
+    except ValueError as exc:
+        raise LicenseError('激活码有效期无效') from exc
+    if today > expiry:
+        raise LicenseError('授权已到期，请联系卖家续费')
 
 
 def _registry_value(subkey: str, name: str) -> str:
@@ -146,36 +203,23 @@ def get_machine_code(parts: list[str] | None = None) -> str:
 
 
 def make_code(payload: dict, private_file: str | Path) -> str:
-    """卖家签发激活码（仅 tools/license_tool.py 调用）。"""
-    data = json.loads(Path(private_file).read_text(encoding='utf-8-sig'))
-    private_n = int(data['n'], 16)
-    private_d = int(data['d'], 16)
-    body = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
-    signed_part = f'{CODE_PREFIX}.{_b64url_encode(body)}'.encode('ascii')
-    signature = _rsa_sign(signed_part, private_n, private_d)
-    return f'{CODE_PREFIX}.{_b64url_encode(body)}.{_b64url_encode(signature)}'
+    """卖家签发绑定机器码的专属激活码（仅 tools/license_tool.py 调用）。"""
+    return _sign_payload(payload, CODE_PREFIX, private_file)
+
+
+def make_card(payload: dict, private_file: str | Path) -> str:
+    """卖家预生成不绑定机器码的通用卡密（仅 tools/license_tool.py 调用）。"""
+    return _sign_payload(payload, CARD_PREFIX, private_file)
+
+
+def new_card_key() -> str:
+    alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    return ''.join(secrets.choice(alphabet) for _ in range(12))
 
 
 def verify_code(code: str, *, machine: str | None = None, today: date | None = None, check_time: bool = True) -> License:
-    """校验激活码的签名、机器绑定与有效期。"""
-    if not isinstance(code, str):
-        raise LicenseError('激活码为空')
-    code = code.strip()
-    segments = code.split('.')
-    if len(segments) != 3 or segments[0] != CODE_PREFIX:
-        raise LicenseError('激活码格式不正确')
-    try:
-        body = _b64url_decode(segments[1])
-        signature = _b64url_decode(segments[2])
-    except Exception as exc:
-        raise LicenseError('激活码已损坏') from exc
-    signed_part = f'{CODE_PREFIX}.{segments[1]}'.encode('ascii')
-    if not _rsa_verify(signed_part, signature, int(PUBLIC_KEY_N, 16), int(PUBLIC_KEY_E, 16)):
-        raise LicenseError('激活码校验失败，非本软件官方授权')
-    try:
-        payload = json.loads(body.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise LicenseError('激活码内容无效') from exc
+    """校验 DH1 专属激活码的签名、机器绑定与有效期。"""
+    payload = _signed_payload(code, CODE_PREFIX)
     if payload.get('v') != 1:
         raise LicenseError('激活码版本不受支持')
     expected_machine = (machine or get_machine_code()).upper()
@@ -184,20 +228,58 @@ def verify_code(code: str, *, machine: str | None = None, today: date | None = N
     expires = str(payload.get('e', ''))
     if check_time:
         now = today or date.today()
-        if expires != '永久':
-            try:
-                expiry = date.fromisoformat(expires)
-            except ValueError as exc:
-                raise LicenseError('激活码有效期无效') from exc
-            if now > expiry:
-                raise LicenseError('授权已到期，请联系卖家续费')
+        _check_expiry(expires, now)
         _check_clock_rollback(now)
     return License(
         machine=expected_machine,
         expires=expires,
         buyer=str(payload.get('b', '')),
         serial=str(payload.get('s', '')),
+        source='专属激活码',
     )
+
+
+def verify_card(card: str, *, today: date | None = None, check_time: bool = True) -> Card:
+    """校验 DHK1 通用卡密的签名与有效期（不检查机器码）。"""
+    payload = _signed_payload(card, CARD_PREFIX)
+    if payload.get('v') != 2:
+        raise LicenseError('卡密版本不受支持')
+    expires = str(payload.get('e', ''))
+    if check_time:
+        now = today or date.today()
+        _check_expiry(expires, now)
+        _check_clock_rollback(now)
+    return Card(
+        key=str(payload.get('k', '')),
+        expires=expires,
+        buyer=str(payload.get('b', '')),
+    )
+
+
+def _card_binding_digest(card: str, machine: str) -> str:
+    return hashlib.sha256(_CARD_BIND_SALT + b'|' + card.strip().encode('ascii') + b'|' + machine.encode('ascii')).hexdigest()
+
+
+def save_license(code: str, *, machine: str | None = None) -> License:
+    """激活并保存本机授权；DHK1 卡密会自动与当前机器绑定。"""
+    code = code.strip()
+    current = (machine or get_machine_code()).upper()
+    if code.startswith(CARD_PREFIX + '.'):
+        card = verify_card(code)
+        binding = '\n'.join((code, current, _card_binding_digest(code, current))) + '\n'
+        lic = License(machine=current, expires=card.expires, buyer=card.buyer,
+                      serial=card.key, source='通用卡密')
+    else:
+        lic = verify_code(code, machine=current)
+        binding = code + '\n'
+    folder = _storage_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / _LICENSE_FILE
+    temp = path.with_suffix('.tmp')
+    temp.write_text(binding, encoding='ascii')
+    os.replace(temp, path)
+    (folder / _LAST_SEEN_FILE).write_text(date.today().isoformat() + '\n', encoding='ascii')
+    return lic
 
 
 def _storage_dir() -> Path:
@@ -227,21 +309,23 @@ def load_license(*, machine: str | None = None) -> License | None:
     if not path.is_file():
         return None
     try:
-        return verify_code(path.read_text(encoding='ascii').strip(), machine=machine)
-    except (OSError, LicenseError):
+        text = path.read_text(encoding='ascii').strip()
+        lines = text.splitlines()
+        if lines and lines[0].strip().startswith(CARD_PREFIX + '.'):
+            if len(lines) != 3:
+                return None
+            card, bound_machine, digest = (line.strip() for line in lines)
+            current = (machine or get_machine_code()).upper()
+            if bound_machine.upper() != current:
+                return None
+            if not hmac.compare_digest(digest, _card_binding_digest(card, current)):
+                return None
+            info = verify_card(card)
+            return License(machine=current, expires=info.expires, buyer=info.buyer,
+                           serial=info.key, source='通用卡密')
+        return verify_code(text, machine=machine)
+    except (OSError, LicenseError, UnicodeDecodeError):
         return None
-
-
-def save_license(code: str, *, machine: str | None = None) -> License:
-    lic = verify_code(code, machine=machine)
-    folder = _storage_dir()
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / _LICENSE_FILE
-    temp = path.with_suffix('.tmp')
-    temp.write_text(code.strip() + '\n', encoding='ascii')
-    os.replace(temp, path)
-    (folder / _LAST_SEEN_FILE).write_text(date.today().isoformat() + '\n', encoding='ascii')
-    return lic
 
 
 def activate_or_exit() -> License | None:

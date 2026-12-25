@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import tempfile
 import unittest
 from datetime import date
@@ -101,6 +102,47 @@ class LicenseTests(unittest.TestCase):
                 loaded = lic.load_license(machine=self.machine_a)
                 self.assertEqual(loaded.serial, 'SN001')
                 self.assertIsNone(lic.load_license(machine=self.machine_b))
+
+    def _card(self, expires='2027-12-31', batch='测试批次'):
+        return lic.make_card(
+            {'v': 2, 'k': lic.new_card_key(), 'e': expires, 'b': batch},
+            self.private,
+        )
+
+    @unittest.skipUnless(os.environ.get('DH_RUN_LICENSE_TESTS') == '1', '卖家私钥未配置时跳过')
+    def test_card_auto_binds_to_first_machine_and_rejects_transfer(self):
+        card = self._card()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(lic, '_storage_dir', return_value=Path(tmp)):
+                self.assertIsNone(lic.load_license(machine=self.machine_a))
+                saved = lic.save_license(card, machine=self.machine_a)
+                self.assertEqual(saved.source, '通用卡密')
+                self.assertEqual(saved.machine, self.machine_a)
+                loaded = lic.load_license(machine=self.machine_a)
+                self.assertEqual(loaded.expires, '2027-12-31')
+                # 转发到另一台电脑：绑定机器码不同，拒绝
+                self.assertIsNone(lic.load_license(machine=self.machine_b))
+                # 篡改绑定机器码：摘要不匹配，拒绝
+                path = Path(tmp) / 'license.key'
+                lines = path.read_text(encoding='ascii').splitlines()
+                lines[1] = self.machine_b
+                path.write_text('\n'.join(lines) + '\n', encoding='ascii')
+                self.assertIsNone(lic.load_license(machine=self.machine_b))
+
+    @unittest.skipUnless(os.environ.get('DH_RUN_LICENSE_TESTS') == '1', '卖家私钥未配置时跳过')
+    def test_card_tampered_and_expired_rejected(self):
+        card = self._card()
+        tampered = card[:-1] + ('A' if card[-1] != 'A' else 'B')
+        with self.assertRaises(lic.LicenseError):
+            lic.verify_card(tampered, today=date(2027, 1, 1))
+        expired = self._card(expires='2027-01-01')
+        with self.assertRaises(lic.LicenseError):
+            lic.verify_card(expired, today=date(2027, 1, 2))
+
+    def test_card_key_unique(self):
+        keys = {lic.new_card_key() for _ in range(50)}
+        self.assertEqual(len(keys), 50)
+        self.assertTrue(all(re.fullmatch(r'[A-HJ-NP-Z2-9]{12}', k) for k in keys))
 
     def test_updates_disabled_in_frozen_commercial_build(self):
         import importlib

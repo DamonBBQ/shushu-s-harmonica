@@ -2,8 +2,9 @@
 
 用法示例：
   python tools/license_tool.py machine
+  python tools/license_tool.py card --count 100 --batch 2026首批 --days 365 --out cards.txt
   python tools/license_tool.py issue --machine XXXX-XXXX-XXXX-XXXX --buyer 张三 --days 365
-  python tools/license_tool.py verify --code DH1....
+  python tools/license_tool.py verify --code DHK1....
   python tools/license_tool.py batch --file machines.txt --days 365
 
 私钥默认位于 %USERPROFILE%\\.delta-harmonica-seller\\private_key.json，
@@ -19,10 +20,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.license import (  # noqa: E402
-    CODE_PREFIX,
+    CARD_PREFIX,
     LicenseError,
     get_machine_code,
+    make_card,
     make_code,
+    new_card_key,
+    verify_card,
     verify_code,
 )
 
@@ -71,9 +75,37 @@ def cmd_issue(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_card(args: argparse.Namespace) -> int:
+    private = Path(args.private) if args.private else default_private_key()
+    if not private.is_file():
+        print(f'找不到卖家私钥：{private}', file=sys.stderr)
+        return 2
+    expires = _expiry(args)
+    rows = []
+    seen: set[str] = set()
+    for _ in range(args.count):
+        key = new_card_key()
+        while key in seen:
+            key = new_card_key()
+        seen.add(key)
+        card = make_card({'v': 2, 'k': key, 'e': expires, 'b': args.batch}, private)
+        rows.append(f'{key}\t{expires}\t{card}')
+    text = '\n'.join(rows) + '\n'
+    if args.out:
+        Path(args.out).write_text(text, encoding='ascii')
+        print(f'已生成 {args.count} 张卡密 -> {args.out}')
+    else:
+        print(text, end='')
+    return 0
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     code = args.code or (Path(args.file).read_text(encoding='ascii').strip() if args.file else '')
     try:
+        if code.startswith(CARD_PREFIX + '.'):
+            card = verify_card(code, check_time=not args.no_time)
+            print(f'有效卡密 | 编号 {card.key} | 有效期 {card.expires} | 批次 {card.buyer or "-"}')
+            return 0
         lic = verify_code(code, machine=args.machine, check_time=not args.no_time)
     except LicenseError as exc:
         print(f'无效：{exc}', file=sys.stderr)
@@ -127,7 +159,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_issue.add_argument('--out', help='输出到文件而非标准输出')
     p_issue.set_defaults(func=cmd_issue)
 
-    p_verify = sub.add_parser('verify', help='校验激活码')
+    p_card = sub.add_parser('card', help='批量预生成通用卡密（买家无需发机器码，输卡密自动绑定本机）')
+    p_card.add_argument('--count', type=int, default=1, help='生成张数（默认 1）')
+    p_card.add_argument('--batch', default='', help='批次/备注')
+    p_card.add_argument('--days', type=int, default=365, help='有效天数（默认 365）')
+    p_card.add_argument('--expires', help='到期日期 YYYY-MM-DD')
+    p_card.add_argument('--permanent', action='store_true', help='永久授权')
+    p_card.add_argument('--private', help='卖家私钥路径')
+    p_card.add_argument('--out', help='输出到文件（TSV：编号、有效期、卡密）')
+    p_card.set_defaults(func=cmd_card)
+
+    p_verify = sub.add_parser('verify', help='校验激活码或卡密')
     p_verify.add_argument('--code', help='激活码内容')
     p_verify.add_argument('--file', help='从文件读取激活码')
     p_verify.add_argument('--machine', help='指定机器码（默认当前电脑）')
