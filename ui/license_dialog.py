@@ -40,11 +40,8 @@ class ActivationDialog(QDialog):
         title.setStyleSheet('font-size: 18px; font-weight: 700;')
         layout.addWidget(title)
 
-        intro = QLabel(
-            '本软件为单机授权：激活后与本机硬件绑定，一份授权仅限一台电脑使用。\n'
-            '输入卖家提供的卡密即可自动联网绑定本机，无需发送机器码；'
-            '同一卡密在另一台电脑激活会被拒绝，转发程序文件夹也无法运行。'
-        )
+        intro = QLabel('请输入激活码：')
+        intro.setStyleSheet('font-size: 16px; font-weight: 600;')
         intro.setWordWrap(True)
         layout.addWidget(intro)
 

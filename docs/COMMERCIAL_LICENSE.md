@@ -1,5 +1,8 @@
 # 商业版单机授权说明（commercial 分支）
 
+> 完整的上架、发货、解绑/吊销与更新发布流程见 [商品版卖家操作指引.md](商品版卖家操作指引.md)。
+> 售卖分支为 `商品版`，每次更新后在仓库根目录运行 `发布商品版.bat` 即可提交并推送到 Git。
+
 ## 整体架构
 
 - **在线激活服务器**：`https://harmonica-license.app.workbuddy.host/?sharecode=5OFGQKCN6I`
