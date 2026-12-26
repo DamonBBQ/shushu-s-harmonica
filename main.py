@@ -9,6 +9,15 @@ from ui.main_window import MainWindow
 
 
 def main() -> int:
+    # 商业版启动闸门：防篡改自检 + 防调试（源码运行时自动跳过）
+    from core.guard import startup_gate
+
+    gate_error = startup_gate()
+    cli_flags = ('--audio-self-test', '--machine-code', '--license-info', '--online-check', '--activate')
+    if gate_error and any(flag in sys.argv for flag in cli_flags):
+        print(gate_error, file=sys.stderr)
+        return 1
+
     if '--audio-self-test' in sys.argv:
         from core.audio_check import check
         check()
@@ -63,6 +72,11 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName('Delta Harmonica Player')
     app.setApplicationVersion(__version__)
+    if gate_error:
+        from PySide6.QtWidgets import QMessageBox
+
+        QMessageBox.critical(None, '无法启动', gate_error)
+        return 1
     if activate_or_exit() is None:
         return 0
     ok, reason = check_on_startup()
@@ -76,6 +90,9 @@ def main() -> int:
     window.setWindowTitle(f'{window.windowTitle()} v{app.applicationVersion()}')
     window.closed.connect(app.quit, Qt.QueuedConnection)
     window.show()
+    from core.guard import start_guard
+
+    start_guard(app, window)
     return qt_exec(app)
 
 

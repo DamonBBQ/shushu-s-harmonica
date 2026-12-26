@@ -125,12 +125,16 @@ class LicenseTests(unittest.TestCase):
                 self.assertEqual(loaded.expires, '2027-12-31')
                 # 转发到另一台电脑：绑定机器码不同，拒绝
                 self.assertIsNone(lic.load_license(machine=self.machine_b))
-                # 篡改绑定机器码：摘要不匹配，拒绝
+                # 本地授权文件为 DPAPI 密文，不含卡密明文
                 path = Path(tmp) / 'license.key'
-                lines = path.read_text(encoding='ascii').splitlines()
-                lines[1] = self.machine_b
-                path.write_text('\n'.join(lines) + '\n', encoding='ascii')
-                self.assertIsNone(lic.load_license(machine=self.machine_b))
+                sealed = path.read_text(encoding='ascii')
+                self.assertTrue(sealed.startswith('DHP1.'))
+                self.assertNotIn(card, sealed)
+                # 篡改密文（修改密文主体）：拒绝
+                mid = len(sealed) // 2
+                tampered = sealed[:mid] + ('A' if sealed[mid] != 'A' else 'B') + sealed[mid + 1:]
+                path.write_text(tampered, encoding='ascii')
+                self.assertIsNone(lic.load_license(machine=self.machine_a))
 
     @unittest.skipUnless(os.environ.get('DH_RUN_LICENSE_TESTS') == '1', '卖家私钥未配置时跳过')
     def test_card_tampered_and_expired_rejected(self):
@@ -186,6 +190,41 @@ class LicenseTests(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertIn('吊销', reason)
                 self.assertIsNone(lic.load_license(machine=real_machine))
+
+    @unittest.skipUnless(os.environ.get('DH_RUN_LICENSE_TESTS') == '1', '卖家私钥未配置时跳过')
+    def test_legacy_plaintext_license_still_loads(self):
+        card = self._card()
+        with tempfile.TemporaryDirectory() as tmp:
+            binding = '\n'.join((card, self.machine_a, lic._card_binding_digest(card, self.machine_a))) + '\n'
+            (Path(tmp) / 'license.key').write_text(binding, encoding='ascii')
+            with mock.patch.object(lic, '_storage_dir', return_value=Path(tmp)), \
+                    mock.patch.object(lic, 'ONLINE_REQUIRED', False):
+                loaded = lic.load_license(machine=self.machine_a)
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded.source, '通用卡密')
+
+    def test_rollback_detected_from_secondary_marker(self):
+        from datetime import timedelta
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            secondary = store / 'secondary-seen.txt'
+            secondary.write_text((date.today() + timedelta(days=5)).isoformat() + '\n', encoding='ascii')
+            with mock.patch.object(lic, '_storage_dir', return_value=store), \
+                    mock.patch.object(lic, '_secondary_markers_enabled', return_value=True), \
+                    mock.patch.object(lic, '_secondary_seen_file', return_value=secondary):
+                with self.assertRaises(lic.LicenseError):
+                    lic._check_clock_rollback(date.today())
+
+    def test_sealed_marker_does_not_expose_plaintext(self):
+        sealed = lic._seal_marker('2027-01-01')
+        self.assertTrue(sealed.startswith('DHM1.'))
+        self.assertNotIn('2027-01-01', sealed)
+
+    def test_client_signature_hmac(self):
+        from core import online_license as ol
+        sig = ol.client_signature(b'{"card":"x"}')
+        self.assertEqual(len(sig), 64)
+        self.assertNotEqual(sig, ol.client_signature(b'{"card":"y"}'))
 
     def test_updates_disabled_in_frozen_commercial_build(self):
         import importlib

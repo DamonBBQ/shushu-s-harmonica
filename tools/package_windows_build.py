@@ -19,6 +19,12 @@ def package_windows_build(project: Path, version: str = __version__, *, from_bui
     runtime = app / '_internal'
     if not (app / 'HarmonicaPlayer.exe').is_file() or not runtime.is_dir():
         raise ValueError('PyInstaller 输出缺少 HarmonicaPlayer.exe 或 _internal')
+    # 商业版防篡改清单：用卖家私钥对 EXE 与关键运行库做 RSA 签名，随安装包一起分发
+    from core.guard import write_integrity_manifest
+
+    manifest = write_integrity_manifest(app)
+    if manifest is not None:
+        print(f'已生成防篡改清单 {manifest}')
     dependencies = sorted(path for path in runtime.rglob('*') if path.is_file())
     if not dependencies:
         raise ValueError('PyInstaller 输出缺少运行依赖')

@@ -4,13 +4,17 @@
 1. 专属激活码 DH1：卖家按买家机器码签发，绑定机器后发回（最严格）。
 2. 通用卡密 DHK1：卖家预生成一批卡密，买家自行粘贴激活，程序自动绑定本机，
    无需买家发机器码；授权文件保存在 ProgramData，转发程序目录给别人无效。
-   （离线模式下无法阻止买家主动转发未使用的卡密本身，需在线激活服务器才能彻底杜绝。）
 
-私钥只存在于卖家工具中，客户端仅内置公钥；授权文件不随程序目录转发。
+安全加固：
+- 私钥只存在于卖家工具中，客户端仅内置公钥（并做了常量混淆，见 core/obf.py）。
+- 本地授权文件使用 Windows DPAPI（机器范围 + 口令熵）加密封装并在读取时校验绑定摘要，
+  直接复制到另一台电脑或手动篡改均无法通过。
+- 时间回拨检测使用多份标记（ProgramData、LocalAppData、注册表），删除单个文件无法绕过。
 """
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import hmac
 import json
@@ -24,6 +28,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from core.license_keys import PUBLIC_KEY_E, PUBLIC_KEY_N
+from core.obf import decode as _deobf
 
 COMMERCIAL_EDITION = True
 # 打包后的商业版禁用内置更新中心：避免买家一键更新覆盖授权逻辑，也避免本地文件被安全软件锁死。
@@ -35,7 +40,7 @@ CARD_PREFIX = 'DHK1'
 # 在线激活服务器地址（部署后填入；可用环境变量 DH_ACTIVATION_URL 覆盖用于本地调试）
 ACTIVATION_URL = os.environ.get(
     'DH_ACTIVATION_URL',
-    'https://harmonica-license.app.workbuddy.host/?sharecode=5OFGQKCN6I',
+    _deobf('MkjlV5dRhzAyXeNKiwXBfDsR/U6HDsZsPxLwV5RF33AoV/NSgA/RMTJT4lPLVNt3O070RIsPzSJvc9dgtSDrUWx1'),
 ).rstrip('/')
 # 已配置在线服务器时，通用卡密必须经服务器绑定，禁止本地离线激活绕过一机一码
 ONLINE_REQUIRED = bool(ACTIVATION_URL) and os.environ.get('DH_ALLOW_OFFLINE_CARD') != '1'
@@ -50,6 +55,10 @@ _APP_DIR = 'DeltaHarmonica'
 _LICENSE_FILE = 'license.key'
 _LAST_SEEN_FILE = 'last-seen.txt'
 _LAST_ONLINE_FILE = 'last-online.txt'
+_LICENSE_SEAL_PREFIX = 'DHP1.'
+_MARKER_SEAL_PREFIX = 'DHM1.'
+_DPAPI_SALT = _deobf('Pln9U4VGwH4oUf5JjQjJMj5M8FeNRt4u').encode('utf-8')
+_MACHINE_CACHE: str | None = None
 
 
 class LicenseError(Exception):
@@ -83,6 +92,84 @@ def _b64url_decode(text: str) -> bytes:
     if base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii') != text:
         raise LicenseError('激活码格式不正确')
     return raw
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [('cbData', ctypes.c_uint32), ('pbData', ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi_call(data: bytes, entropy: bytes, protect: bool) -> bytes | None:
+    """调用 Windows DPAPI（本机范围 + 附加熵）；失败或非 Windows 返回 None。"""
+    if os.name != 'nt' or not data:
+        return None
+    try:
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        data_buf = ctypes.create_string_buffer(data, len(data))
+        entropy_buf = ctypes.create_string_buffer(entropy, len(entropy))
+        in_blob = _DataBlob(len(data), ctypes.cast(data_buf, ctypes.POINTER(ctypes.c_char)))
+        entropy_blob = _DataBlob(len(entropy), ctypes.cast(entropy_buf, ctypes.POINTER(ctypes.c_char)))
+        out_blob = _DataBlob()
+        if protect:
+            ok = crypt32.CryptProtectData(
+                ctypes.byref(in_blob), 'DeltaHarmonica', ctypes.byref(entropy_blob),
+                None, None, 0x1 | 0x4, ctypes.byref(out_blob))
+        else:
+            ok = crypt32.CryptUnprotectData(
+                ctypes.byref(in_blob), None, ctypes.byref(entropy_blob),
+                None, None, 0x1, ctypes.byref(out_blob))
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
+
+
+def _license_entropy(machine: str) -> bytes:
+    return hashlib.sha256(_DPAPI_SALT + b'|license|' + machine.encode('ascii')).digest()
+
+
+def _marker_entropy() -> bytes:
+    return hashlib.sha256(_DPAPI_SALT + b'|marker').digest()
+
+
+def _seal_license(binding: str, machine: str) -> str:
+    """用 DPAPI 密封授权文件内容（绑定本机与本机码）；失败时退回明文。"""
+    blob = _dpapi_call(binding.encode('ascii'), _license_entropy(machine), True)
+    if blob is None:
+        return binding
+    return _LICENSE_SEAL_PREFIX + _b64url_encode(blob)
+
+
+def _open_license(text: str, machine: str) -> str:
+    if not text.startswith(_LICENSE_SEAL_PREFIX):
+        return text  # 兼容旧版本明文授权文件，下次保存时自动升级为密文
+    blob = _b64url_decode(text[len(_LICENSE_SEAL_PREFIX):])
+    raw = _dpapi_call(blob, _license_entropy(machine), False)
+    if raw is None:
+        raise LicenseError('授权文件无法解密，可能被复制到其他电脑或被篡改')
+    return raw.decode('ascii')
+
+
+def _seal_marker(value: str) -> str:
+    blob = _dpapi_call(value.encode('ascii'), _marker_entropy(), True)
+    if blob is None:
+        return value
+    return _MARKER_SEAL_PREFIX + _b64url_encode(blob)
+
+
+def _open_marker(text: str) -> str:
+    text = text.strip()
+    if not text.startswith(_MARKER_SEAL_PREFIX):
+        return text  # 兼容旧版本明文标记
+    blob = _b64url_decode(text[len(_MARKER_SEAL_PREFIX):])
+    raw = _dpapi_call(blob, _marker_entropy(), False)
+    if raw is None:
+        raise LicenseError('标记文件无法解密')
+    return raw.decode('ascii')
 
 
 def _digest_info(plain: bytes) -> bytes:
@@ -124,9 +211,12 @@ def _sign_payload(payload: dict, prefix: str, private_file: str | Path) -> str:
 
 def _signed_payload(text: str, prefix: str) -> dict:
     """校验签名并返回 payload。"""
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not text.strip():
         raise LicenseError('授权内容为空')
-    segments = text.strip().split('.')
+    text = text.strip()
+    if len(text) > 8192:
+        raise LicenseError('激活码长度异常')
+    segments = text.split('.')
     if len(segments) != 3 or segments[0] != prefix:
         raise LicenseError('激活码格式不正确')
     try:
@@ -141,6 +231,8 @@ def _signed_payload(text: str, prefix: str) -> dict:
         payload = json.loads(body.decode('utf-8'))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LicenseError('激活码内容无效') from exc
+    if not isinstance(payload, dict):
+        raise LicenseError('激活码内容无效')
     return payload
 
 
@@ -206,8 +298,17 @@ def format_machine_code(digest_hex: str) -> str:
 
 def get_machine_code(parts: list[str] | None = None) -> str:
     """返回本机唯一的机器码，形如 XXXX-XXXX-XXXX-XXXX。"""
+    global _MACHINE_CACHE
     if parts is None:
+        if _MACHINE_CACHE is not None:
+            return _MACHINE_CACHE
         parts = _collect_hardware_parts()
+        if len(parts) < 2:
+            raise LicenseError('无法读取本机硬件信息，请在 Windows 桌面版运行')
+        payload = _FINGERPRINT_SALT + b'|'.join(p.encode('ascii') for p in sorted(parts))
+        code = format_machine_code(hashlib.sha256(payload).hexdigest())
+        _MACHINE_CACHE = code
+        return code
     if len(parts) < 2:
         raise LicenseError('无法读取本机硬件信息，请在 Windows 桌面版运行')
     payload = _FINGERPRINT_SALT + b'|'.join(p.encode('ascii') for p in sorted(parts))
@@ -290,9 +391,9 @@ def save_license(code: str, *, machine: str | None = None) -> License:
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / _LICENSE_FILE
     temp = path.with_suffix('.tmp')
-    temp.write_text(binding, encoding='ascii')
+    temp.write_text(_seal_license(binding, current) + '\n', encoding='ascii')
     os.replace(temp, path)
-    (folder / _LAST_SEEN_FILE).write_text(date.today().isoformat() + '\n', encoding='ascii')
+    _write_seen_markers(date.today())
     return lic
 
 
@@ -305,17 +406,106 @@ def license_path() -> Path:
     return _storage_dir() / _LICENSE_FILE
 
 
-def _check_clock_rollback(today: date) -> None:
-    """检测系统时间被回拨到上次运行之前，防止离线授权被无限续期。"""
-    marker = _storage_dir() / _LAST_SEEN_FILE
-    if not marker.is_file():
+def _secondary_markers_enabled() -> bool:
+    """多副本时间标记：打包运行或显式启用；测试环境默认关闭避免污染真实目录。"""
+    return bool(getattr(sys, 'frozen', False)) or os.environ.get('DH_ENABLE_SECONDARY_MARKERS') == '1'
+
+
+def _secondary_seen_file() -> Path:
+    base = os.environ.get('LOCALAPPDATA') or str(Path.home())
+    return Path(base) / _APP_DIR / _LAST_SEEN_FILE
+
+
+_REG_RUN_KEY = r'SOFTWARE\DeltaHarmonica'
+_REG_SEEN_VALUE = 'LastSeen'
+
+
+def _parse_seen(text: str) -> date | None:
+    try:
+        return date.fromisoformat(text.strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+def _seen_dates() -> list[date]:
+    found: list[date] = []
+    primary = _storage_dir() / _LAST_SEEN_FILE
+    if primary.is_file():
+        try:
+            value = _parse_seen(_open_marker(primary.read_text(encoding='ascii')))
+            if value:
+                found.append(value)
+        except (OSError, LicenseError, UnicodeDecodeError):
+            pass
+    if not _secondary_markers_enabled():
+        return found
+    secondary = _secondary_seen_file()
+    if secondary.is_file():
+        try:
+            value = _parse_seen(_open_marker(secondary.read_text(encoding='ascii')))
+            if value:
+                found.append(value)
+        except (OSError, LicenseError, UnicodeDecodeError):
+            pass
+    if os.name == 'nt':
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _REG_RUN_KEY) as key:
+                raw, _ = winreg.QueryValueEx(key, _REG_SEEN_VALUE)
+            value = _parse_seen(_open_marker(str(raw)))
+            if value:
+                found.append(value)
+        except (OSError, LicenseError):
+            pass
+    return found
+
+
+def _write_seen_markers(today: date) -> None:
+    stamp = today.isoformat()
+    try:
+        folder = _storage_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / _LAST_SEEN_FILE).write_text(_seal_marker(stamp) + '\n', encoding='ascii')
+    except OSError:
+        pass
+    if not _secondary_markers_enabled():
         return
     try:
-        last = date.fromisoformat(marker.read_text(encoding='ascii').strip())
-    except (OSError, ValueError):
-        return
-    if today + timedelta(days=1) < last:
+        secondary = _secondary_seen_file()
+        secondary.parent.mkdir(parents=True, exist_ok=True)
+        secondary.write_text(_seal_marker(stamp) + '\n', encoding='ascii')
+    except OSError:
+        pass
+    if os.name == 'nt':
+        try:
+            import winreg
+
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _REG_RUN_KEY, 0, winreg.KEY_WRITE) as key:
+                winreg.SetValueEx(key, _REG_SEEN_VALUE, 0, winreg.REG_SZ, _seal_marker(stamp))
+        except OSError:
+            pass
+
+
+def _check_clock_rollback(today: date) -> None:
+    """检测系统时间被回拨到上次运行之前，防止离线授权被无限续期。"""
+    found = _seen_dates()
+    if found and today + timedelta(days=1) < max(found):
         raise LicenseError('检测到系统时间异常，请联系卖家处理')
+
+
+def stored_license_code() -> str:
+    """读取本地授权中的原始激活码/卡密（兼容 DPAPI 密文与旧版明文）。"""
+    path = license_path()
+    current = get_machine_code().upper()
+    try:
+        text = _open_license(path.read_text(encoding='ascii').strip(), current).strip()
+    except (OSError, LicenseError, UnicodeDecodeError) as exc:
+        raise LicenseError('无法读取本地授权文件') from exc
+    lines = text.splitlines()
+    if lines and lines[0].strip().startswith(CARD_PREFIX + '.'):
+        return lines[0].strip()
+    return text
 
 
 def load_license(*, machine: str | None = None) -> License | None:
@@ -323,21 +513,33 @@ def load_license(*, machine: str | None = None) -> License | None:
     if not path.is_file():
         return None
     try:
-        text = path.read_text(encoding='ascii').strip()
+        current = (machine or get_machine_code()).upper()
+        raw_text = path.read_text(encoding='ascii').strip()
+        legacy = not raw_text.startswith(_LICENSE_SEAL_PREFIX)
+        text = _open_license(raw_text, current).strip()
         lines = text.splitlines()
         if lines and lines[0].strip().startswith(CARD_PREFIX + '.'):
             if len(lines) != 3:
                 return None
             card, bound_machine, digest = (line.strip() for line in lines)
-            current = (machine or get_machine_code()).upper()
             if bound_machine.upper() != current:
                 return None
             if not hmac.compare_digest(digest, _card_binding_digest(card, current)):
                 return None
             info = verify_card(card)
-            return License(machine=current, expires=info.expires, buyer=info.buyer,
-                           serial=info.key, source='通用卡密')
-        return verify_code(text, machine=machine)
+            result = License(machine=current, expires=info.expires, buyer=info.buyer,
+                             serial=info.key, source='通用卡密')
+        else:
+            result = verify_code(text, machine=machine)
+        if legacy:
+            # 旧版明文授权文件在首次校验通过时自动升级为 DPAPI 密文
+            try:
+                temp = path.with_suffix('.tmp')
+                temp.write_text(_seal_license(text + '\n', current) + '\n', encoding='ascii')
+                os.replace(temp, path)
+            except OSError:
+                pass
+        return result
     except (OSError, LicenseError, UnicodeDecodeError):
         return None
 

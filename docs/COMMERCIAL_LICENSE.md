@@ -50,3 +50,12 @@ HarmonicaPlayer.exe --activate <卡密>    # 命令行激活（卡密或专属�
 - 服务器更新：修改 `shushu-s-harmonica-server` 后重新发布该目录；云端数据库数据会保留，不必迁移本地文件。
 - 内置更新中心在打包版中关闭，防止买家覆盖授权逻辑。
 - 离线客户端仍无法阻止专业逆向者反编译修改 EXE 跳过校验；如需更高强度，可加代码混淆/加壳。
+
+
+## 防护加固（2026-12 更新）
+
+- 本地授权文件 `license.key` 使用 Windows DPAPI 密封（机器范围 + 机器码派生熵），不再是可读明文。
+- 时间回拨标记写入 ProgramData / LocalAppData / 注册表三处并密封。
+- 打包时用卖家私钥生成 RSA 签名完整性清单 `_internal/integrity.json`，客户端启动与运行期间校验 EXE/DLL 是否被修改。
+- 启动闸门与运行期守护检测调试器/跟踪环境，并定时复检本地授权与在线状态。
+- 服务端 `/api/activate`、`/api/validate` 要求 `X-DH-Signature` 客户端请求签名，并启用 IP 限流。

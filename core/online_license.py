@@ -1,6 +1,8 @@
 """客户端在线激活与启动复核（配合在线激活服务器）。"""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import urllib.error
 import urllib.request
@@ -14,13 +16,27 @@ from core.license import (
     ONLINE_REQUIRED,
     License,
     LicenseError,
+    _marker_entropy,
+    _open_marker,
+    _seal_marker,
     _storage_dir,
     get_machine_code,
     license_path,
     load_license,
     save_license,
+    stored_license_code,
 )
+from core.obf import decode as _deobf
 from core.version import __version__
+
+# 与服务端 config.json / server.py 保持一致的客户端请求签名密钥（仅防脚本伪造请求，已混淆存储）
+_CLIENT_SECRET = _deobf('PlTyeNdTyX5vWvJEhwqZKW1aoRHUDpgoYgynQYAOyX1oWPQS')
+_LAST_ONLINE_FILE = 'last-online.txt'
+
+
+def client_signature(raw_body: bytes) -> str:
+    """对请求体做 HMAC-SHA256，服务端据此拒绝非官方客户端伪造的激活/校验请求。"""
+    return hmac.new(_CLIENT_SECRET.encode('utf-8'), raw_body, hashlib.sha256).hexdigest()
 
 
 def _post(path: str, payload: dict, timeout: float = 6) -> dict:
@@ -29,10 +45,11 @@ def _post(path: str, payload: dict, timeout: float = 6) -> dict:
     parts = urlsplit(ACTIVATION_URL)
     query = urlencode(parse_qsl(parts.query))
     url = f'{parts.scheme}://{parts.netloc}{path}' + (f'?{query}' if query else '')
+    body = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
     request = urllib.request.Request(
         url,
-        data=json.dumps(payload).encode('utf-8'),
-        headers={'Content-Type': 'application/json'},
+        data=body,
+        headers={'Content-Type': 'application/json', 'X-DH-Signature': client_signature(body)},
         method='POST',
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -42,7 +59,7 @@ def _post(path: str, payload: dict, timeout: float = 6) -> dict:
 def _mark_online_ok() -> None:
     folder = _storage_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / 'last-online.txt').write_text(date.today().isoformat() + '\n', encoding='ascii')
+    (folder / _LAST_ONLINE_FILE).write_text(_seal_marker(date.today().isoformat()) + '\n', encoding='ascii')
 
 
 def activate_online(card: str, *, machine: str | None = None, timeout: float = 8) -> License:
@@ -70,11 +87,7 @@ def activate_online(card: str, *, machine: str | None = None, timeout: float = 8
 
 
 def _stored_code() -> str:
-    text = license_path().read_text(encoding='ascii').strip()
-    first = text.splitlines()[0].strip()
-    if first.startswith(CARD_PREFIX + '.'):
-        return first
-    return text
+    return stored_license_code()
 
 
 def check_on_startup(timeout: float = 4) -> tuple[bool, str]:
@@ -87,12 +100,12 @@ def check_on_startup(timeout: float = 4) -> tuple[bool, str]:
     try:
         data = _post('/api/validate', {'code': _stored_code()}, timeout)
     except Exception:
-        marker = _storage_dir() / 'last-online.txt'
+        marker = _storage_dir() / _LAST_ONLINE_FILE
         if not marker.is_file():
             return False, '首次激活需要联网，请连接网络后重试'
         try:
-            last = date.fromisoformat(marker.read_text(encoding='ascii').strip())
-        except (OSError, ValueError):
+            last = date.fromisoformat(_open_marker(marker.read_text(encoding='ascii')))
+        except (OSError, ValueError, LicenseError):
             return False, '无法确认在线授权状态，请联网重试'
         if (date.today() - last).days > OFFLINE_GRACE_DAYS:
             return False, f'已超过 {OFFLINE_GRACE_DAYS} 天未联网验证，请连接网络后重试'

@@ -69,7 +69,7 @@ set "QT_QPA_PLATFORM="
 
 set "STEP=building the EXE with PyInstaller"
 echo [3/4] Building the EXE...
-"%PYTHON_EXE%" %PYTHON_ARGS% -m PyInstaller --noconfirm --clean --windowed --distpath build\packaged --name HarmonicaPlayer %AI_ARGS% main.py >> "%BUILD_LOG%" 2>&1
+"%PYTHON_EXE%" %PYTHON_ARGS% -m PyInstaller --noconfirm --clean --windowed --distpath build\packaged --name HarmonicaPlayer %AI_ARGS% --optimize 1 main.py >> "%BUILD_LOG%" 2>&1
 if errorlevel 1 goto :failed
 
 set "STEP=assembling the release package"
