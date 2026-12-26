@@ -1,0 +1,41 @@
+name: Sync main into 商品版
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-main-to-commodity
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 商品版
+          fetch-depth: 0
+      - name: Merge latest main into 商品版
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main 商品版
+          git checkout -B 商品版 origin/商品版
+          if git merge-base --is-ancestor origin/main HEAD; then
+            echo "商品版 already contains the latest main; nothing to merge."
+            exit 0
+          fi
+          if ! git merge --no-edit origin/main; then
+            echo "::error::main 与 商品版 存在合并冲突，请手动在本地解决后推送到 商品版。"
+            git diff --name-only --diff-filter=U || true
+            exit 1
+          fi
+          git push origin HEAD:商品版
+          echo "已把 main 的最新提交同步到 商品版。"

@@ -6,6 +6,7 @@
   python tools/publish_commodity.py -m "更新说明"       指定提交说明
   python tools/publish_commodity.py --set-remote <url> 绑定另一个仓库地址（远程名 commodity）并推送
   python tools/publish_commodity.py --no-push          只做本地提交，不推送
+  python tools/publish_commodity.py --no-sync-main     跳过自动合并 main 的步骤
   python tools/publish_commodity.py --status           只查看当前状态，不改动
 """
 from __future__ import annotations
@@ -76,6 +77,39 @@ def ensure_branch() -> None:
     out(f'已基于「{base}」创建并切换到「{BRANCH}」分支')
 
 
+def ref_exists(ref: str) -> bool:
+    return run('rev-parse', '--verify', '--quiet', ref, check=False).returncode == 0
+
+
+def is_ancestor(ancestor: str, descendant: str) -> bool:
+    return run('merge-base', '--is-ancestor', ancestor, descendant, check=False).returncode == 0
+
+
+def sync_main() -> bool:
+    """把 main 的最新提交合并进「商品版」，保持主分支与商品版同步。冲突时撤销合并并返回 False。"""
+    for ref, label in (('main', '本地 main'), ('origin/main', '远程 main')):
+        if ref == 'origin/main':
+            fetched = run('fetch', 'origin', 'main', check=False)
+            if fetched.returncode != 0:
+                out('无法访问远程 main（网络不可用？），跳过与远程 main 的同步。')
+                continue
+        if not ref_exists(ref):
+            continue
+        if is_ancestor(ref, 'HEAD'):
+            continue
+        out(f'主分支有更新，正在把{label}（{ref}）合并到「{BRANCH}」...')
+        result = run('merge', '--no-edit', ref, check=False)
+        if result.returncode != 0:
+            conflicts = run('diff', '--name-only', '--diff-filter=U', check=False).stdout.strip()
+            run('merge', '--abort', check=False)
+            out(f'合并{label}时发生冲突，已撤销本次合并，请手动解决后重试：')
+            out(conflicts or (result.stdout or result.stderr).strip())
+            out('处理方法：git checkout 商品版 → git merge main → 解决冲突并提交 → 再运行发布脚本')
+            return False
+        out(f'已把{label}合并到「{BRANCH}」')
+    return True
+
+
 def print_status() -> None:
     out(f'仓库：{ROOT}')
     branch = run('rev-parse', '--abbrev-ref', 'HEAD', check=False).stdout.strip()
@@ -98,6 +132,7 @@ def main() -> int:
     parser.add_argument('-m', '--message', default='', help='提交说明（默认带时间）')
     parser.add_argument('--set-remote', metavar='URL', default='', help='绑定/更新商品版专用远程仓库地址')
     parser.add_argument('--no-push', action='store_true', help='只本地提交，不推送')
+    parser.add_argument('--no-sync-main', action='store_true', help='跳过自动合并 main 的步骤')
     parser.add_argument('--status', action='store_true', help='只查看状态')
     args = parser.parse_args()
 
@@ -125,6 +160,10 @@ def main() -> int:
         out(f'已提交：{message}')
     else:
         out('没有新的文件改动，跳过提交')
+
+    if not args.no_sync_main:
+        if not sync_main():
+            return 3
 
     if args.no_push:
         out('已按 --no-push 跳过推送')
