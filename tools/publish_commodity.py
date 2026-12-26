@@ -4,7 +4,7 @@
 用法（在仓库根目录或双击 发布商品版.bat）：
   python tools/publish_commodity.py                    提交全部改动并推送
   python tools/publish_commodity.py -m "更新说明"       指定提交说明
-  python tools/publish_commodity.py --set-remote <url> 绑定自己的仓库地址（远程名 commodity）并推送
+  python tools/publish_commodity.py --set-remote <url> 绑定另一个仓库地址（远程名 commodity）并推送
   python tools/publish_commodity.py --no-push          只做本地提交，不推送
   python tools/publish_commodity.py --status           只查看当前状态，不改动
 """
@@ -18,7 +18,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BRANCH = '商品版'
-UPSTREAM_REPO = 'damonbbq/shushu-s-harmonica'
 COMMODITY_REMOTE = 'commodity'
 
 
@@ -41,11 +40,6 @@ def fail(message: str, code: int = 1) -> int:
 def remote_url(name: str) -> str:
     result = run('remote', 'get-url', name, check=False)
     return result.stdout.strip() if result.returncode == 0 else ''
-
-
-def is_upstream(url: str) -> bool:
-    normalized = url.lower().removesuffix('.git')
-    return UPSTREAM_REPO in normalized
 
 
 def pick_remote() -> tuple[str, str]:
@@ -90,8 +84,7 @@ def print_status() -> None:
     out(status or '工作区干净')
     name, url = pick_remote()
     if url:
-        note = '（原作者上游仓库，商品版不会推送过去）' if is_upstream(url) else ''
-        out(f'推送远程：{name} -> {url} {note}')
+        out(f'推送远程：{name} -> {url}')
     else:
         out('推送远程：未配置')
     recent = run('log', '--oneline', '-3', check=False).stdout.strip()
@@ -140,12 +133,7 @@ def main() -> int:
     name, url = pick_remote()
     if not url:
         out('未配置任何 Git 远程仓库，改动已提交到本地「商品版」分支。')
-        out('要同步到自己的仓库，请先执行一次：')
-        out('  发布商品版.bat --set-remote <你的仓库地址>')
-        return 0
-    if is_upstream(url):
-        out('远程 origin 是原作者仓库（DamonBBQ/shushu-s-harmonica），不会把商品版推送过去。')
-        out('改动已保存在本地「商品版」分支。要同步到你自己的仓库：')
+        out('要同步到远程，请先绑定仓库地址：')
         out('  发布商品版.bat --set-remote <你的仓库地址>')
         return 0
 
@@ -154,6 +142,7 @@ def main() -> int:
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         out('推送失败，改动仍已保存在本地「商品版」分支，可稍后重试。')
+        out('如远程仓库地址或权限有变，可用 --set-remote <仓库地址> 重新绑定。')
         out(f'git 输出：{detail}')
         return 2
     out(f'已推送「{BRANCH}」分支到 {name}')
