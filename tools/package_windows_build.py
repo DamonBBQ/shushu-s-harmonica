@@ -2,7 +2,6 @@ from argparse import ArgumentParser
 from datetime import datetime
 from pathlib import Path
 from shutil import copytree
-from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from core.app_updater import ApplicationUpdater
@@ -34,41 +33,57 @@ def package_windows_build(project: Path, version: str = __version__, *, from_bui
     if x86:
         archive_path = archive_path.with_name(archive_path.name.replace('-x64.zip', '-x86.zip'))
     checksum_path = archive_path.with_suffix('.zip.sha256')
-    with TemporaryDirectory(dir=dist) as temporary:
-        staging = Path(temporary)
-        staged_scores = staging / 'scores'
-        copy_bundled_scores(project / 'scores', staged_scores)
-        staged_version = staging / 'app-version.txt'
-        staged_version.write_text(version + '\n', encoding='utf-8')
-        staged_zip = staging / archive_path.name
-        with ZipFile(staged_zip, 'w', compression=ZIP_DEFLATED) as archive:
-            # Do not publish personal exports or logs left beside the EXE.
-            for path in (app / 'HarmonicaPlayer.exe', *dependencies):
-                archive.write(path, path.relative_to(app.parent).as_posix())
-            for path in sorted(staged_scores.iterdir()):
-                archive.write(path, f'{app.name}/scores/{path.name}')
-            archive.write(staged_version, f'{app.name}/{staged_version.name}')
 
-        staged_checksum = staging / checksum_path.name
-        staged_checksum.write_text(sha256_of(staged_zip) + '\n', encoding='ascii')
-        # Merge local scores only after sealing the distributable archive.
-        ApplicationUpdater.merge_local_scores(installed / 'scores', staged_scores)
-        copytree(staged_scores, app / 'scores', dirs_exist_ok=True)
-        staged_version.replace(app / staged_version.name)
-        if from_build:
-            backup = None
-            if installed.exists():
-                stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-                backup = installed.rename(dist / f'HarmonicaPlayer-backup-{stamp}')
-                print(f'已保留上一次打包目录 {backup}')
-            try:
-                app.rename(installed)
-            except OSError:
-                if backup is not None:
-                    backup.rename(installed)
-                raise
-        staged_zip.replace(archive_path)
-        staged_checksum.replace(checksum_path)
+    # 复用固定暂存目录、只同步差异文件：避免大批量删除被安全软件/删除保护拦截
+    staging = project / 'build' / ('packaged-x86' if x86 else 'packaged') / '_staging'
+    staging.mkdir(parents=True, exist_ok=True)
+    staged_scores = staging / 'scores'
+    staged_scores.mkdir(exist_ok=True)
+    previous_names = {path.name for path in staged_scores.iterdir()}
+    copy_bundled_scores(project / 'scores', staged_scores)
+    current_names = {path.name for path in staged_scores.iterdir()}
+    for stale in sorted(previous_names - current_names):
+        (staged_scores / stale).unlink()
+
+    staged_version = staging / 'app-version.txt'
+    staged_version.write_text(version + '\n', encoding='utf-8')
+    staged_zip = staging / archive_path.name
+    with ZipFile(staged_zip, 'w', compression=ZIP_DEFLATED) as archive:
+        # Do not publish personal exports or logs left beside the EXE.
+        for path in (app / 'HarmonicaPlayer.exe', *dependencies):
+            archive.write(path, path.relative_to(app.parent).as_posix())
+        for path in sorted(staged_scores.iterdir()):
+            archive.write(path, f'{app.name}/scores/{path.name}')
+        archive.write(staged_version, f'{app.name}/{staged_version.name}')
+
+    staged_checksum = staging / checksum_path.name
+    staged_checksum.write_text(sha256_of(staged_zip) + '\n', encoding='ascii')
+    # Merge local scores only after sealing the distributable archive.
+    ApplicationUpdater.merge_local_scores(installed / 'scores', staged_scores)
+    copytree(staged_scores, app / 'scores', dirs_exist_ok=True)
+    staged_version.replace(app / staged_version.name)
+    if from_build:
+        backup = None
+        if installed.exists():
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+            backup = installed.rename(dist / f'HarmonicaPlayer-backup-{stamp}')
+            print(f'已保留上一次打包目录 {backup}')
+        try:
+            app.rename(installed)
+        except OSError:
+            if backup is not None:
+                backup.rename(installed)
+            raise
+    staged_zip.replace(archive_path)
+    staged_checksum.replace(checksum_path)
+
+    # 打包最后一道闸门：自动校验完整性清单、关键文件哈希与发布包
+    # （仅测试夹具等非完整目录没有清单；真实构建必定生成清单并强制校验）
+    if manifest is not None:
+        from tools.verify_build_integrity import verify_build
+
+        if not verify_build(project, version=version, x86=x86):
+            raise ValueError('打包完整性清单校验未通过，请检查上方错误')
     return archive_path
 
 

@@ -57,5 +57,6 @@ HarmonicaPlayer.exe --activate <卡密>    # 命令行激活（卡密或专属�
 - 本地授权文件 `license.key` 使用 Windows DPAPI 密封（机器范围 + 机器码派生熵），不再是可读明文。
 - 时间回拨标记写入 ProgramData / LocalAppData / 注册表三处并密封。
 - 打包时用卖家私钥生成 RSA 签名完整性清单 `_internal/integrity.json`，客户端启动与运行期间校验 EXE/DLL 是否被修改。
+- 打包流程最后一步自动运行 `tools/verify_build_integrity.py` 校验清单签名、关键文件哈希、ZIP 内容与 `.sha256`，不通过即中止打包。
 - 启动闸门与运行期守护检测调试器/跟踪环境，并定时复检本地授权与在线状态。
 - 服务端 `/api/activate`、`/api/validate` 要求 `X-DH-Signature` 客户端请求签名，并启用 IP 限流。

@@ -38,7 +38,7 @@ if not defined PYTHON_EXE (
 "%PYTHON_EXE%" %PYTHON_ARGS% -c "import sys; print(sys.executable); print(sys.version)" >> "%BUILD_LOG%" 2>&1
 
 set "STEP=installing Python dependencies"
-echo [1/4] Installing Python dependencies...
+echo [1/5] Installing Python dependencies...
 "%PYTHON_EXE%" %PYTHON_ARGS% -m pip --version >> "%BUILD_LOG%" 2>&1
 if errorlevel 1 (
     "%PYTHON_EXE%" %PYTHON_ARGS% -m ensurepip --upgrade >> "%BUILD_LOG%" 2>&1
@@ -61,20 +61,25 @@ if errorlevel 1 goto :failed
 set "AI_ARGS=--collect-binaries onnxruntime --add-data build/audio_model:core/model"
 :tests
 set "STEP=running regression tests"
-echo [2/4] Running regression tests...
+echo [2/5] Running regression tests...
 set "QT_QPA_PLATFORM=offscreen"
 "%PYTHON_EXE%" %PYTHON_ARGS% -m unittest discover -s tests -v >> "%BUILD_LOG%" 2>&1
 if errorlevel 1 goto :failed
 set "QT_QPA_PLATFORM="
 
 set "STEP=building the EXE with PyInstaller"
-echo [3/4] Building the EXE...
+echo [3/5] Building the EXE...
 "%PYTHON_EXE%" %PYTHON_ARGS% -m PyInstaller --noconfirm --clean --windowed --distpath build\packaged --name HarmonicaPlayer %AI_ARGS% --optimize 1 main.py >> "%BUILD_LOG%" 2>&1
 if errorlevel 1 goto :failed
 
 set "STEP=assembling the release package"
-echo [4/4] Assembling the release package...
+echo [4/5] Assembling the release package...
 "%PYTHON_EXE%" %PYTHON_ARGS% -m tools.package_windows_build --from-build >> "%BUILD_LOG%" 2>&1
+if errorlevel 1 goto :failed
+
+set "STEP=verifying the integrity manifest"
+echo [5/5] Verifying the integrity manifest...
+"%PYTHON_EXE%" %PYTHON_ARGS% -m tools.verify_build_integrity >> "%BUILD_LOG%" 2>&1
 if errorlevel 1 goto :failed
 
 echo.
