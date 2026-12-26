@@ -85,6 +85,26 @@ def is_ancestor(ancestor: str, descendant: str) -> bool:
     return run('merge-base', '--is-ancestor', ancestor, descendant, check=False).returncode == 0
 
 
+def sync_remote_branch(remote: str) -> bool:
+    """远程「商品版」有别人/Actions 自动同步的新提交时先合并，避免推送被拒。"""
+    fetched = run('fetch', remote, BRANCH, check=False)
+    if fetched.returncode != 0:
+        out('无法访问远程「商品版」，稍后推送时再试。')
+        return True
+    ref = f'{remote}/{BRANCH}'
+    if not ref_exists(ref) or is_ancestor(ref, 'HEAD'):
+        return True
+    out(f'远程「{BRANCH}」有新提交（如 GitHub Actions 自动同步），先合并到本地...')
+    result = run('merge', '--no-edit', ref, check=False)
+    if result.returncode != 0:
+        conflicts = run('diff', '--name-only', '--diff-filter=U', check=False).stdout.strip()
+        run('merge', '--abort', check=False)
+        out(f'合并远程「{BRANCH}」时发生冲突，已撤销合并，请手动处理后再运行发布脚本：')
+        out(conflicts or (result.stdout or result.stderr).strip())
+        return False
+    return True
+
+
 def sync_main() -> bool:
     """把 main 的最新提交合并进「商品版」，保持主分支与商品版同步。冲突时撤销合并并返回 False。"""
     for ref, label in (('main', '本地 main'), ('origin/main', '远程 main')):
@@ -161,7 +181,10 @@ def main() -> int:
     else:
         out('没有新的文件改动，跳过提交')
 
+    name, url = pick_remote()
     if not args.no_sync_main:
+        if url and not sync_remote_branch(name):
+            return 3
         if not sync_main():
             return 3
 
@@ -169,7 +192,6 @@ def main() -> int:
         out('已按 --no-push 跳过推送')
         return 0
 
-    name, url = pick_remote()
     if not url:
         out('未配置任何 Git 远程仓库，改动已提交到本地「商品版」分支。')
         out('要同步到远程，请先绑定仓库地址：')
